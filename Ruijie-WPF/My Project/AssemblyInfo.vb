@@ -19,11 +19,11 @@ Imports System.Runtime.InteropServices
 '       程序集绑定标识。只有 Major.Minor 参与绑定，因此同一大版本内
 '       修 bug 也不改它，避免给使用者带来无谓的重新绑定。
 '
-'   AssemblyFileVersion           2.0.0.0
+'   AssemblyFileVersion           2.0.1.0
 '       文件版本，Windows 文件属性里看到的就是它。热修复可以只动第 4 位
 '       （例如 2.0.0.1），不必动 AssemblyVersion。
 '
-'   AssemblyInformationalVersion  2.0.0
+'   AssemblyInformationalVersion  2.0.1
 '       给人看的版本，界面「关于」显示的就是它（见 VersionHelper.GetAppVersion）。
 '       不写第 4 位，避免把内部构建号暴露成产品版本。
 '
@@ -40,5 +40,5 @@ Imports System.Runtime.InteropServices
 ' ============================================================================
 
 <Assembly: AssemblyVersion("2.0.0.0")>
-<Assembly: AssemblyFileVersion("2.0.0.0")>
-<Assembly: AssemblyInformationalVersion("2.0.0")>
+<Assembly: AssemblyFileVersion("2.0.1.0")>
+<Assembly: AssemblyInformationalVersion("2.0.1")>
