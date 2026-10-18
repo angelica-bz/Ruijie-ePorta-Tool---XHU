@@ -42,6 +42,12 @@ Public Class NetworkMonitor
     Private ReadOnly _RecentLogsLock As New Object()
     Private _Thread As Thread
 
+    ''' <summary>
+    ''' 待执行的自动重试任务（同一时刻最多一个）。
+    ''' 只用内存状态 + 循环里比对时刻，不额外起定时器/线程，因此随监控线程一起结束。
+    ''' </summary>
+    Private ReadOnly _Retry As New ReconnectRetryState()
+
     Public ReadOnly Property IsCurrentlyConnected As Boolean
         Get
             Return _WasConnected.HasValue AndAlso _WasConnected.Value
@@ -84,6 +90,8 @@ Public Class NetworkMonitor
     ''' </summary>
     Public Sub [Stop]()
         _StopEvent.Set()
+        ' 退出时撤销待执行重试：监控线程结束后不会再有新的认证尝试
+        _Retry.Reset()
         Dim Th = _Thread
         If Th IsNot Nothing AndAlso Th.IsAlive Then
             Try
@@ -124,12 +132,15 @@ Public Class NetworkMonitor
                     RaiseSchoolStatus(ServerUrl)
 
                     If Not IsConnected AndAlso GetAutoReconnect() Then
+                        ' 记录中断起点，恢复/重连成功时才能算出「持续多久」。
+                        ' 原实现只在运行期断线时记，启动即断网会得到「持续 未知」。
+                        _DisconnectTime = Now
                         RaiseLog("[" & Ts & "] 启动时已断网，尝试连接…")
-                        TryReconnect(ServerUrl, Now)
+                        RunReconnectAttempt(ServerUrl, Now)
                     End If
 
                 ElseIf _WasConnected.Value AndAlso Not IsConnected Then
-                    RaiseLog("[" & Ts & "] ⚠ 网络已断开")
+                    ' ---- 断线边沿：一次中断只在这里开一次头 ----
                     RaiseStatus(False)
                     _WasConnected = False
                     _DisconnectTime = Now
@@ -138,40 +149,103 @@ Public Class NetworkMonitor
                     _DisconnectSchoolReachable = SchoolReachable
                     Dim OnlineDuration As String = If(_ConnectedSince.HasValue, FormatDuration(Now - _ConnectedSince.Value), "未知")
                     Dim Reason As String = If(SchoolReachable, "认证服务器可达,疑似认证丢失", "认证服务器不可达,疑似物理断网")
-                    WriteDisconnectLog("[" & Now.ToString("HH:mm:ss") & "] ⬇ 中断开始 | 已在线 " & OnlineDuration & " | " & Reason)
+
+                    ' 新的一次中断：退避从头开始，上一次的待执行任务作废
+                    _Retry.Reset()
+                    ' 单行记录。原来这里是「⚠ 网络已断开」+「⬇ 中断开始」两行写同一个事件。
+                    RaiseLog(ModReconnectPolicy.FormatDisconnectLine(Ts, OnlineDuration, Reason))
 
                     If GetAutoReconnect() Then
-                        RaiseLog("[" & Ts & "] 尝试自动重连…")
-                        Dim Ok = TryReconnect(ServerUrl, Now)
-                        If Ok Then
-                            Dim Dur As String = If(_DisconnectTime.HasValue, FormatDuration(DateTime.Now - _DisconnectTime.Value), "未知")
-                            Dim SchoolNow = CheckSchool(ServerUrl)
-                            WriteDisconnectLog("[" & DateTime.Now.ToString("HH:mm:ss") & "] ⬆ 中断结束(自动重连) | 持续 " & Dur & " | 认证服务器: " & If(SchoolNow, "可达", "不可达"))
-                        End If
+                        RunReconnectAttempt(ServerUrl, Now)
                     End If
 
                 ElseIf Not _WasConnected.Value AndAlso IsConnected Then
-                    RaiseLog("[" & Ts & "] 网络已恢复")
-                    RaiseStatus(True)
                     _WasConnected = True
                     _ConnectedSince = Now
+                    _Retry.Reset()
 
                     Dim Dur As String = If(_DisconnectTime.HasValue, FormatDuration(Now - _DisconnectTime.Value), "未知")
                     Dim SchoolNow = CheckSchool(ServerUrl)
-                    WriteDisconnectLog("[" & Now.ToString("HH:mm:ss") & "] ⬆ 中断结束(自行恢复) | 持续 " & Dur & " | 认证服务器: " & If(SchoolNow, "可达", "不可达"))
+                    RaiseLog(ModReconnectPolicy.FormatRecoveryLine(Now.ToString("HH:mm:ss"), Dur, SchoolNow))
+                    RaiseStatus(True)
+
+                ElseIf Not _WasConnected.Value AndAlso Not IsConnected Then
+                    ' ---- 持续断线：执行到期的重试（原实现只在断线边沿试一次，失败后永不重试）----
+                    If Not GetAutoReconnect() Then
+                        ' 用户关掉了开关：撤销待执行任务
+                        _Retry.Reset()
+                    ElseIf ModReconnectPolicy.ShouldAttemptNow(GetAutoReconnect(), IsConnected,
+                                                               IsAuthenticating, _Retry, Now) Then
+                        _Retry.ConsumeDue()
+                        RunReconnectAttempt(ServerUrl, Now)
+                    End If
 
                 ElseIf _WasConnected.Value AndAlso IsConnected Then
                     If Not _ConnectedSince.HasValue Then _ConnectedSince = Now
                 End If
 
                 Dim Interval As Integer = Math.Max(1, GetReconnectInterval())
-                _StopEvent.WaitOne(Interval * 1000)
+                Dim SleepMs As Integer = Interval * 1000
+                ' 有待执行重试时不要让轮询间隔把重试时刻拖晚（配置最大 99 秒）。
+                ' 已到期（RemainingMs=0）时说明本拍就该执行；若因为认证闸门被占用而没能执行，
+                ' 这里退回正常轮询间隔，避免 100ms 级空转。
+                If _Retry.HasPendingRetry Then
+                    Dim Remain As Integer = _Retry.RemainingMs(DateTime.Now)
+                    If Remain > 0 Then SleepMs = Math.Min(SleepMs, Remain)
+                End If
+                _StopEvent.WaitOne(SleepMs)
 
             Catch ex As Exception
                 RaiseLog("[" & DateTime.Now.ToString("HH:mm:ss") & "] 监控线程异常: " & ex.ToString())
                 _StopEvent.WaitOne(5000)
             End Try
         Loop
+    End Sub
+
+    ''' <summary>
+    ''' 执行一次自动重连尝试，并按结果登记（或放弃）下一次重试。
+    ''' 首次重连与后续重试都走这里 —— 「尝试 → 分类 → 登记」只有一套实现。
+    ''' </summary>
+    Private Sub RunReconnectAttempt(ServerUrl As String, Now As DateTime)
+        ' 与手动「连接」共用同一道认证闸门：这里再挡一次，避免排队的重试
+        ' 和用户刚点的连接同时发出 login 请求。
+        If IsAuthenticating Then
+            ' 不并发，但也不能把这次重试弄丢 —— 顺延一个轮询间隔后再来
+            _Retry.DeferFor(Now, GetReconnectInterval())
+            Log("[Monitor] 已有认证正在进行，本次自动重连顺延")
+            Return
+        End If
+
+        Dim Outcome As ReconnectAttemptOutcome = TryReconnect(ServerUrl, Now)
+
+        If Outcome IsNot Nothing AndAlso Outcome.Success Then
+            _Retry.Reset()
+            _WasConnected = True
+            _ConnectedSince = DateTime.Now
+            RaiseStatus(True)
+
+            Dim Dur As String = If(_DisconnectTime.HasValue,
+                                   FormatDuration(DateTime.Now - _DisconnectTime.Value), "未知")
+            Dim SchoolNow As Boolean = CheckSchool(ServerUrl)
+            _DisconnectSchoolReachable = SchoolNow
+            ' 成功只留一行：同时带「自动重连成功」信号与中断时长
+            RaiseLog(ModReconnectPolicy.FormatReconnectSuccessLine(
+                     DateTime.Now.ToString("HH:mm:ss"), Dur, SchoolNow))
+            Return
+        End If
+
+        Dim Kind As ReconnectRetryKind = ModReconnectPolicy.ClassifyFailure(Outcome)
+        Dim FailureText As String = If(Outcome Is Nothing, "未知原因", If(Outcome.Message, "未知原因"))
+        Dim Delay As Integer = _Retry.ScheduleAfterFailure(Kind, GetReconnectInterval(), DateTime.Now)
+        Dim Ts As String = DateTime.Now.ToString("HH:mm:ss")
+
+        If Kind = ReconnectRetryKind.NoRetry Then
+            ' 失败只留一行：分类 + 原因 + 明确说明不再自动重试
+            RaiseLog(ModReconnectPolicy.FormatNoRetryLine(Ts, FailureText))
+        Else
+            ' 失败只留一行：分类 + 原因 + 下次重试间隔（原来这里会再写一行「自动重连: 失败(...)」）
+            RaiseLog(ModReconnectPolicy.FormatRetryLine(Ts, Kind, FailureText, Delay, _Retry.ConsecutiveFailures))
+        End If
     End Sub
 
     ''' <summary>
@@ -182,28 +256,36 @@ Public Class NetworkMonitor
     ''' 每次重连都会重新探测门户，因此不再依赖旧配置里那份过期的 queryString，
     ''' DHCP 换 IP 之后同样能拿到新的认证参数。
     ''' 由于每次都会重新读配置文件，改完学号/密码/运营商无需重启程序即可生效。
+    '''
+    ''' 返回值只描述本次尝试的结果（不写成功/失败日志），判定与日志由
+    ''' <see cref="RunReconnectAttempt"/> 统一处理，避免同一事件被记录两次。
     ''' </summary>
-    Private Function TryReconnect(ServerUrl As String, Now As DateTime) As Boolean
+    Private Function TryReconnect(ServerUrl As String, Now As DateTime) As ReconnectAttemptOutcome
         Dim Ts As String = Now.ToString("HH:mm:ss")
         ModAuthTrace.CountReconnect()
-        RaiseLog("[" & Ts & "] 正在获取门户认证参数并提交认证…")
+        ' 尝试编号：连续失败次数 + 1，便于在两行同名日志中区分「第几次」
+        RaiseLog("[" & Ts & "] 自动重连尝试 #" & (_Retry.ConsecutiveFailures + 1) &
+                 "：正在获取门户认证参数并提交认证…")
 
         ' ---- 1. 读取最新配置并构造运行期账号 ----
         Dim Context As RuntimeAuthContext = Nothing
         Try
             Context = BuildRuntimeAuthContext(BindAddress:=ResolveBindAddressForReconnect(Ts))
         Catch ex As Exception
-            Dim Msg0 As String = "读取配置异常 (" & ex.Message & ")"
-            RaiseLog("[" & DateTime.Now.ToString("HH:mm:ss") & "] 自动重连失败: " & Msg0)
-            WriteDisconnectLog("[" & DateTime.Now.ToString("HH:mm:ss") & "]   自动重连: 失败 (" & Msg0 & ")")
-            Return False
+            Return New ReconnectAttemptOutcome With {
+                .Success = False,
+                .LocalFailure = True,
+                .Message = "读取配置异常 (" & ex.Message & ")"
+            }
         End Try
 
         If Not Context.IsValid Then
-            ' 账户/配置问题：本地就能判定，不发无效请求
-            RaiseLog("[" & DateTime.Now.ToString("HH:mm:ss") & "] 自动重连失败: " & Context.ErrorMessage)
-            WriteDisconnectLog("[" & DateTime.Now.ToString("HH:mm:ss") & "]   自动重连: 失败 (" & Context.ErrorMessage & ")")
-            Return False
+            ' 账户/配置问题：本地就能判定，不发无效请求，也不该继续自动重试
+            Return New ReconnectAttemptOutcome With {
+                .Success = False,
+                .LocalFailure = True,
+                .Message = Context.ErrorMessage
+            }
         End If
 
         ' ---- 2. 走统一认证链 ----
@@ -212,27 +294,23 @@ Public Class NetworkMonitor
             AuthResult = Authenticate(Context.Account, Context.ProbeUrl, Context.Server,
                                       Context.Timeout, Context.BindAddress)
         Catch ex As Exception
-            Dim Msg1 As String = "认证异常 (" & ex.Message & ")"
-            RaiseLog("[" & DateTime.Now.ToString("HH:mm:ss") & "] 自动重连失败: " & Msg1)
-            WriteDisconnectLog("[" & DateTime.Now.ToString("HH:mm:ss") & "]   自动重连: 失败 (" & Msg1 & ")")
-            Return False
+            ' 异常多半是网络层抖动，按暂时性失败处理，交给上层决定是否重试
+            Return New ReconnectAttemptOutcome With {
+                .Success = False,
+                .Message = "认证异常 (" & ex.Message & ")"
+            }
         End Try
 
-        Dim Now2 As DateTime = DateTime.Now
-        Dim Ts2 As String = Now2.ToString("HH:mm:ss")
         If AuthResult IsNot Nothing AndAlso AuthResult.Success Then
-            RaiseLog("[" & Ts2 & "] 自动重连成功")
-            RaiseStatus(True)
-            _WasConnected = True
-            _ConnectedSince = Now2
-            Return True
+            Return New ReconnectAttemptOutcome With {.Success = True, .Result = AuthResult}
         End If
 
         ' 失败：按 网络 / 认证参数 / 账户 / 门户 四类给出说明
-        Dim Msg As String = DescribeFailure(AuthResult)
-        RaiseLog("[" & Ts2 & "] 自动重连失败: " & Msg)
-        WriteDisconnectLog("[" & Now2.ToString("HH:mm:ss") & "]   自动重连: 失败 (" & Msg & ")")
-        Return False
+        Return New ReconnectAttemptOutcome With {
+            .Success = False,
+            .Result = AuthResult,
+            .Message = DescribeFailure(AuthResult)
+        }
     End Function
 
     ''' <summary>
@@ -292,10 +370,6 @@ Public Class NetworkMonitor
             Return False
         End Try
     End Function
-
-    Private Sub WriteDisconnectLog(Msg As String)
-        DailyWrite(Msg & vbCrLf)
-    End Sub
 
     Private Function GetServerUrl() As String
         Dim Server As String = GetDictStr(GetUrlDict(_Cfg), ConfigKeys.Server)

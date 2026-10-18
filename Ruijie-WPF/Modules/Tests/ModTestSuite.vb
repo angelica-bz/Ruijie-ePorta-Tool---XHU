@@ -23,6 +23,7 @@ Public Module ModTestSuite
         ModTestFramework.Section("RuntimeAuthentication", AddressOf ModRuntimeAuthenticationTests.RegisterAll)
         ModTestFramework.Section("PageConfig", AddressOf ModPageConfigTests.RegisterAll)
         ModTestFramework.Section("失败分类", AddressOf ModFailureClassificationTests.RegisterAll)
+        ModTestFramework.Section("自动重连", AddressOf ModReconnectTests.RegisterAll)
         ModTestFramework.Section("验收仪表", AddressOf ModAuthTraceTests.RegisterAll)
         ModTestFramework.Section("出口地址解析", AddressOf ModBindAddressTests.RegisterAll)
 

@@ -154,6 +154,7 @@
     <Compile Include="Modules\ModPortalDiscover.vb" />
     <Compile Include="Modules\ModPreflight.vb" />
     <Compile Include="Modules\ModMonitor.vb" />
+    <Compile Include="Modules\ModReconnect.vb" />
     <Compile Include="Modules\Tests\ModAuthenticationTests.vb" />
     <Compile Include="Modules\Tests\ModAuthTests.vb" />
     <Compile Include="Modules\Tests\ModAuthTraceTests.vb" />
@@ -165,6 +166,7 @@
     <Compile Include="Modules\Tests\ModNetworkMonitorTests.vb" />
     <Compile Include="Modules\Tests\ModPageConfigTests.vb" />
     <Compile Include="Modules\Tests\ModPortalDiscoverTests.vb" />
+    <Compile Include="Modules\Tests\ModReconnectTests.vb" />
     <Compile Include="Modules\Tests\ModRuntimeAuthenticationTests.vb" />
     <Compile Include="Modules\Tests\ModTestFixtures.vb" />
     <Compile Include="Modules\Tests\ModTestFramework.vb" />
