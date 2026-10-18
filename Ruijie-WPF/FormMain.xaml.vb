@@ -91,6 +91,16 @@ Public Class FormMain
         ModHost.ShowTrayNotification(Title, Message, Timeout)
     End Sub
 
+    ''' <summary>
+    ''' 状态页实例（界面已加载后才有值）。供 --ui-test 的日志滚动自检直接调用，
+    ''' 避免为了断言再去遍历可视树找页面。
+    ''' </summary>
+    Public ReadOnly Property StatusPage As PageStatus
+        Get
+            Return _PageStatus
+        End Get
+    End Property
+
 #End Region
 
 #Region "窗口行为"

@@ -185,9 +185,11 @@ Public Module ModHost
         End If
         EnsureConfig()
         _MainClosed = False
-        ' 记录是谁、在什么模式下创建了主窗口。
-        ' 后台模式下这里必然对应一次「激活」，日志会同时给出调用栈，
-        ' 事后可据此判断窗口是用户点出来的，还是不该建却建了。
+        ' 记录是谁、在什么模式下创建了主窗口，并**在这里**判定是否越界。
+        ' 【判定依据不是 BackgroundMode 本身】——它只表示「进程是 --background 起的」，
+        ' 而后台进程收到用户的合法 GUI 激活后创建窗口是正常行为。
+        ' ModStartupIdentity 会结合「此刻是否存在合法激活请求」给出结论，
+        ' 只有「后台进程没有任何激活请求却长出窗口」才记 StartupViolation。
         ModStartupIdentity.LogMainWindowCreation(BackgroundMode, _PendingCreateReason)
         _PendingCreateReason = "(未标注的调用来源)"
         _Main = New FormMain()
@@ -200,13 +202,17 @@ Public Module ModHost
     ''' 后台启动的实例就是在这里第一次拥有窗口。
     ''' </summary>
     Public Sub OnActivate()
-        MarkCreateReason("第二实例激活（EventWaitHandle）")
+        MarkCreateReason("已有后台实例收到激活请求（EventWaitHandle）")
         ShowMain()
     End Sub
 
     ''' <summary>显示主窗口（必要时才创建），并置前激活。</summary>
     Public Sub ShowMain()
         If _IsShuttingDown Then Return
+        ' 合法 GUI 激活总入口：先登记这次激活，再创建/显示窗口。
+        ' 托盘左键、托盘菜单、第二实例激活最终都汇到这里，
+        ' 由它统一为「后台进程允许建窗口」提供依据。
+        ModStartupIdentity.MarkUiActivation(_PendingCreateReason)
         RunInUi(Sub()
                     Dim W = EnsureMainWindow()
                     If Not W.IsVisible Then W.Show()
@@ -221,10 +227,12 @@ Public Module ModHost
     ''' <summary>托盘左键：可见则收起，不可见则显示。</summary>
     Public Sub ToggleMain()
         If _Main IsNot Nothing AndAlso _Main.IsVisible Then
+            ' 收起不是 GUI 激活
             _Main.Hide()
-        Else
-            ShowMain()
+            Return
         End If
+        ' 「托盘左键打开主窗口」是合法 GUI 激活，ShowMain 会登记它
+        ShowMain()
     End Sub
 
     ''' <summary>
@@ -264,55 +272,85 @@ Public Module ModHost
         AddHandler Tm.Tick,
             Sub()
                 Tm.Stop()
-                Try
-                    Dim HasMain As Boolean = (_Main IsNot Nothing)
-                    Dim WinCount As Integer = -1
-                    Try
-                        WinCount = Application.Current.Windows.Count
-                    Catch
-                    End Try
-                    Dim ModCount As Integer = 0
-                    Dim HasD3d As Boolean = False
-                    Try
-                        Dim Me_ As Process = Process.GetCurrentProcess()
-                        Dim Names = Me_.Modules.Cast(Of ProcessModule)().Select(Function(M) M.ModuleName).ToList()
-                        ModCount = Names.Count
-                        HasD3d = Names.Any(Function(N) N.Equals("d3d9.dll", StringComparison.OrdinalIgnoreCase) OrElse
-                                                  N.Equals("D3DCOMPILER_47.dll", StringComparison.OrdinalIgnoreCase) OrElse
-                                                  N.Equals("nvd3dumx.dll", StringComparison.OrdinalIgnoreCase))
-                    Catch
-                    End Try
-                    Dim WS As Double = 0
-                    Dim PV As Double = 0
-                    Try
-                        Dim Proc_ As Process = Process.GetCurrentProcess()
-                        Proc_.Refresh()
-                        WS = Math.Round(Proc_.WorkingSet64 / 1048576.0, 2)
-                        PV = Math.Round(Proc_.PrivateMemorySize64 / 1048576.0, 2)
-                    Catch
-                    End Try
-
-                    Dim Sb As New Text.StringBuilder()
-                    Sb.AppendLine("[BackgroundForm] 后台启动形态快照（+" & DelaySeconds & "s）")
-                    Sb.AppendLine("  StartupMode      = " & If(BackgroundMode, "Background", "Normal"))
-                    Sb.AppendLine("  FormMainCreated  = " & HasMain.ToString())
-                    Sb.AppendLine("  WpfWindowCount   = " & WinCount.ToString())
-                    Sb.AppendLine("  ModuleCount      = " & ModCount.ToString())
-                    Sb.AppendLine("  D3D/GPU Loaded   = " & HasD3d.ToString())
-                    Sb.AppendLine("  WorkingSet_MB    = " & WS.ToString())
-                    Sb.AppendLine("  Private_MB       = " & PV.ToString())
-                    Sb.AppendLine("  TrayVisible      = " & (TrayIcon IsNot Nothing AndAlso TrayIcon.Visible).ToString())
-                    Sb.AppendLine("  MonitorRunning   = " & (Monitor IsNot Nothing).ToString())
-                    If HasMain OrElse HasD3d Then
-                        Sb.AppendLine(ModStartupIdentity.ViolationPrefix & " 后台模式本不应创建 GUI，但上述指标显示已创建")
-                    End If
-                    TraceLifecycle(Sb.ToString())
-                Catch ex As Exception
-                    Log(ex, "[Host] 后台形态快照失败")
-                End Try
+                TraceLifecycle(EmitBackgroundFormSnapshot(DelaySeconds))
             End Sub
         Tm.Start()
     End Sub
+
+    ''' <summary>
+    ''' 生成一次后台形态快照并返回其文本（不落盘）。
+    ''' 落盘由调用方决定：生产路径（45 秒定时器）直接交 TraceLifecycle，
+    ''' 自检则读回文本做断言 —— 同一份实现，避免复制第二套。
+    '''
+    ''' 判定用**生命周期级**状态：后台进程从未被用户合法激活过、却存在 GUI，才算越界。
+    ''' 用户点托盘打开界面是正常行为 —— 那时窗口创建用的一次性令牌已被消费，
+    ''' 所以这里只能看「是否曾经激活过」（见 ModStartupIdentity.ShouldReportBackgroundGuiViolation）。
+    ''' </summary>
+    Private Function EmitBackgroundFormSnapshot(DelaySeconds As Integer) As String
+        If Not BackgroundMode Then Return ""
+        Try
+            Dim HasMain As Boolean = (_Main IsNot Nothing)
+            Dim WinCount As Integer = -1
+            Try
+                WinCount = Application.Current.Windows.Count
+            Catch
+            End Try
+            Dim ModCount As Integer = 0
+            Dim HasD3d As Boolean = False
+            Try
+                Dim Me_ As Process = Process.GetCurrentProcess()
+                Dim Names = Me_.Modules.Cast(Of ProcessModule)().Select(Function(M) M.ModuleName).ToList()
+                ModCount = Names.Count
+                HasD3d = Names.Any(Function(N) N.Equals("d3d9.dll", StringComparison.OrdinalIgnoreCase) OrElse
+                                          N.Equals("D3DCOMPILER_47.dll", StringComparison.OrdinalIgnoreCase) OrElse
+                                          N.Equals("nvd3dumx.dll", StringComparison.OrdinalIgnoreCase))
+            Catch
+            End Try
+            Dim WS As Double = 0
+            Dim PV As Double = 0
+            Try
+                Dim Proc_ As Process = Process.GetCurrentProcess()
+                Proc_.Refresh()
+                WS = Math.Round(Proc_.WorkingSet64 / 1048576.0, 2)
+                PV = Math.Round(Proc_.PrivateMemorySize64 / 1048576.0, 2)
+            Catch
+            End Try
+
+            Dim Sb As New Text.StringBuilder()
+            Sb.AppendLine("[BackgroundForm] 后台启动形态快照（+" & DelaySeconds & "s）")
+            Sb.AppendLine("  StartupMode      = " & If(BackgroundMode, "Background", "Normal"))
+            Sb.AppendLine("  FormMainCreated  = " & HasMain.ToString())
+            Sb.AppendLine("  UiActivationEverOccurred = " & ModStartupIdentity.UiActivationEverOccurred.ToString())
+            Sb.AppendLine("  WpfWindowCount   = " & WinCount.ToString())
+            Sb.AppendLine("  ModuleCount      = " & ModCount.ToString())
+            Sb.AppendLine("  D3D/GPU Loaded   = " & HasD3d.ToString())
+            Sb.AppendLine("  WorkingSet_MB    = " & WS.ToString())
+            Sb.AppendLine("  Private_MB       = " & PV.ToString())
+            Sb.AppendLine("  TrayVisible      = " & (TrayIcon IsNot Nothing AndAlso TrayIcon.Visible).ToString())
+            Sb.AppendLine("  MonitorRunning   = " & (Monitor IsNot Nothing).ToString())
+            ' 生命周期级判定：后台进程**从未**被用户合法激活过，却存在 GUI，才是越界。
+            ' 用户点托盘打开界面是正常行为 —— 那时窗口创建用的一次性令牌已被消费，
+            ' 所以这里只能看「是否曾经激活过」（见 ModStartupIdentity）。
+            If ModStartupIdentity.ShouldReportBackgroundGuiViolation(BackgroundMode, HasMain OrElse HasD3d) Then
+                Sb.AppendLine(ModStartupIdentity.ViolationPrefix &
+                              " 后台模式本不应创建 GUI，但上述指标显示已创建（且从未发生合法 GUI 激活）")
+            End If
+            Return Sb.ToString()
+        Catch ex As Exception
+            Log(ex, "[Host] 后台形态快照失败")
+            Return ""
+        End Try
+    End Function
+
+    ''' <summary>
+    ''' 自检入口（--ui-test）：立刻生成一次后台形态快照并返回其文本。
+    ''' 与 45 秒定时路径共用 <see cref="EmitBackgroundFormSnapshot"/>，只是不经过 DispatcherTimer
+    ''' —— 自检在约 1 秒内就结束，定时器在那种时序下不保证投递，同步取用才是确定性的。
+    ''' 调用方需自行保证 BackgroundMode 的取值场景。
+    ''' </summary>
+    Public Function TakeBackgroundFormSnapshotForTest() As String
+        Return EmitBackgroundFormSnapshot(0)
+    End Function
 
 #End Region
 

@@ -21,6 +21,18 @@ Public Module ModStartupIdentity
 
     Private _Logged As Boolean = False
 
+    ''' <summary>是否存在尚未被消费的合法 GUI 激活请求（见 MarkUiActivation）。</summary>
+    Private _UiActivationRequested As Boolean = False
+
+    ''' <summary>本进程是否**曾经**发生过合法 GUI 激活；一旦为 True 直到进程结束。</summary>
+    Private _UiActivationEverOccurred As Boolean = False
+
+    ''' <summary>最近一次 GUI 激活的来源标注。</summary>
+    Private _UiActivationCaller As String = ""
+
+    ''' <summary>累计判定的 GUI 越界次数。</summary>
+    Private _ViolationCount As Integer = 0
+
     ''' <summary>进程级启动身份的日志前缀，便于事后 grep。</summary>
     Public Const Prefix As String = "[StartupIdentity]"
 
@@ -141,37 +153,140 @@ Public Module ModStartupIdentity
 #Region "GUI 越界检测"
 
     ''' <summary>
+    ''' 是否存在**尚未被消费**的合法 GUI 激活请求。
+    ''' 一次性令牌：只回答「当前这次窗口创建有没有授权」，创建后即被消费。
+    ''' 生产路径不直接读它（LogMainWindowCreation 内部自行判定），
+    ''' 只有自检需要观察令牌的消费时机，故为 Friend。
+    ''' </summary>
+    Friend ReadOnly Property UiActivationRequested As Boolean
+        Get
+            Return _UiActivationRequested
+        End Get
+    End Property
+
+    ''' <summary>
+    ''' 本进程是否**曾经**发生过合法 GUI 激活（一旦 True 就保持到进程结束）。
+    '''
+    ''' 与 <see cref="UiActivationRequested"/> 的区别：令牌会被消费，而本状态不会。
+    ''' 生命周期级诊断（如后台形态快照）问的是「这个后台进程后来被用户打开过吗」，
+    ''' 用一次性令牌回答就会误报 —— 窗口创建时令牌已被消费，快照再看到 FormMain
+    ''' 就会把一个用户合法打开的后台实例判成 GUI 越界（实测踩过）。
+    ''' </summary>
+    Public ReadOnly Property UiActivationEverOccurred As Boolean
+        Get
+            Return _UiActivationEverOccurred
+        End Get
+    End Property
+
+    ''' <summary>最近一次 GUI 激活的来源标注；未被消费时读取。</summary>
+    Public ReadOnly Property UiActivationCaller As String
+        Get
+            Return _UiActivationCaller
+        End Get
+    End Property
+
+    ''' <summary>
+    ''' 本次进程生命周期内累计判定的 GUI 越界次数（供自检断言）。
+    ''' </summary>
+    Public ReadOnly Property ViolationCount As Integer
+        Get
+            Return _ViolationCount
+        End Get
+    End Property
+
+    ''' <summary>
+    ''' 标记「收到了一次合法的 GUI 激活请求」。
+    ''' 由 ModHost.ShowMain()（托盘左键 / 托盘菜单 / 第二实例激活的唯一出口）在最前面调用。
+    '''
+    ''' 语义：--background 只描述**启动方式** —— 后台进程在启动阶段不应创建 FormMain，
+    ''' 但用户之后主动打开界面是正常行为。因此窗口创建时是否越界，必须看
+    ''' 「此刻是否存在合法的激活请求」，而不是单看 BackgroundMode 这个启动标记。
+    '''
+    ''' 同时置位 <see cref="UiActivationEverOccurred"/>：令牌会被消费，
+    ''' 但「这个进程被用户打开过」这个事实必须留到进程结束，供生命周期级诊断使用。
+    ''' </summary>
+    Public Sub MarkUiActivation(Caller As String)
+        _UiActivationCaller = If(String.IsNullOrEmpty(Caller), "(未标注的 GUI 激活)", Caller)
+        _UiActivationRequested = True
+        _UiActivationEverOccurred = True
+    End Sub
+
+    ''' <summary>
     ''' 主窗口创建时调用。记录是谁、在什么模式下创建的。
-    ''' 若「后台模式」下出现创建，额外输出 StartupViolation 与调用栈。
+    '''
+    ''' 越界判定（BackgroundMode=True 时才有意义）：
+    '''     有合法 GUI 激活请求 —— 正常（用户主动打开界面），**不产生** StartupViolation；
+    '''     没有该请求 —— 后台进程凭空长出窗口，是缺陷，输出 StartupViolation 与调用栈。
+    ''' 激活请求是**一次性**的：被消费后清空，保证「一次激活对应一次创建」。
     ''' </summary>
     Public Sub LogMainWindowCreation(BackgroundMode As Boolean, Caller As String)
         Try
+            Dim Requested As Boolean = _UiActivationRequested
+            Dim CallerText As String = If(Requested, _UiActivationCaller, "(无合法激活请求)")
+            Dim IsViolation As Boolean = BackgroundMode AndAlso Not Requested
+
             Dim Sb As New StringBuilder()
             Sb.AppendLine("[StartupMode] 创建主窗口")
             Sb.AppendLine("  StartupMode           = " & If(BackgroundMode, "Background", "Normal"))
             Sb.AppendLine("  HasBackgroundArgument = " & BackgroundMode.ToString())
             Sb.AppendLine("  FormMainCreated       = True")
             Sb.AppendLine("  Caller                = " & Caller)
+            Sb.AppendLine("  UiActivationRequested = " & Requested.ToString())
+            Sb.AppendLine("  UiActivationEverOccurred = " & _UiActivationEverOccurred.ToString())
+            Sb.AppendLine("  UiActivationCaller    = " & CallerText)
             Sb.AppendLine("  PID                   = " & Process.GetCurrentProcess().Id.ToString())
 
-            If BackgroundMode Then
-                ' 后台模式下创建窗口 = 一定走了「激活」路径（用户点托盘 / 第二实例 / 诊断入口），
-                ' 但如果**没有任何激活来源**就创建了，那就是缺陷，必须留下调用栈。
+            If IsViolation Then
                 Sb.AppendLine(ViolationPrefix)
-                Sb.AppendLine("  StartupMode   = Background")
-                Sb.AppendLine("  FormMainCreated = True")
-                Sb.AppendLine("  Note          = 后台启动本不应创建主窗口；请核对下方调用栈确认来源")
-                Sb.AppendLine("  StackTrace    =")
+                Sb.AppendLine("  StartupMode           = Background")
+                Sb.AppendLine("  FormMainCreated       = True")
+                Sb.AppendLine("  UiActivationRequested = False")
+                Sb.AppendLine("  UiActivationEverOccurred = False")
+                Sb.AppendLine("  Note                  = 后台进程在**没有合法 GUI 激活请求**的情况下创建了主窗口；" &
+                                      "请核对下方调用栈确认来源")
+                Sb.AppendLine("  StackTrace            =")
                 For Each Line In FilteredStack()
                     Sb.AppendLine("    " & Line)
                 Next
             End If
+
+            ' 走到这里这一次激活请求就已经被消费掉了（无论正常还是越界）
+            _UiActivationRequested = False
+            _UiActivationCaller = ""
+            If IsViolation Then _ViolationCount += 1
 
             TraceLifecycle(Sb.ToString())
         Catch ex As Exception
             Log(ex, "[StartupIdentity] 记录主窗口创建失败")
         End Try
     End Sub
+
+    ''' <summary>
+    ''' 自检专用：清空激活状态与累计越界计数。
+    ''' 只被 --ui-test 的启动诊断调用 —— 不重置就无法把多轮场景的计数分开。
+    ''' 因此是 Friend 而非 Public：不进入生产 API 表面。
+    ''' </summary>
+    Friend Sub ResetDiagnostics()
+        _UiActivationRequested = False
+        _UiActivationEverOccurred = False
+        _UiActivationCaller = ""
+        _ViolationCount = 0
+    End Sub
+
+    ''' <summary>
+    ''' 后台形态快照是否应判为 GUI 越界（生命周期级判定）。
+    '''
+    ''' 判据：进程是后台启动的、现在确实有主窗口，而且**整个生命周期内从未发生过
+    ''' 合法 GUI 激活** —— 三者同时成立才说明窗口是自己长出来的。
+    '''
+    ''' 为什么这里用 <see cref="UiActivationEverOccurred"/> 而不是一次性令牌：
+    ''' 用户点托盘打开界面后，令牌在创建窗口时就被消费掉了；快照在 45 秒后才跑，
+    ''' 此时再拿令牌判断，会把一个用户合法打开的后台实例报成越界。
+    ''' </summary>
+    Public Function ShouldReportBackgroundGuiViolation(BackgroundMode As Boolean,
+                                                       FormMainCreated As Boolean) As Boolean
+        Return BackgroundMode AndAlso FormMainCreated AndAlso Not _UiActivationEverOccurred
+    End Function
 
     ''' <summary>只保留本程序自身的帧，去掉冗长的框架栈。</summary>
     Private Function FilteredStack() As String()

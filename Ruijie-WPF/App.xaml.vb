@@ -84,6 +84,17 @@ Class Application
         ' 说明见 CONTRIBUTING.md。
         If e.Args.Contains("--ui-test") Then
             UseUtf8Console()
+            ' 开发期自检不该污染用户的 bin\logs\，与 --test / --diagnose 保持一致。
+            '
+            ' 这里尤其必要：启动诊断的场景 ④ 会**故意**触发一次 StartupViolation
+            ' （用来证明这条诊断没有被关掉），而 LogMainWindowCreation 是走
+            ' TraceLifecycle 落盘的 —— 不关就会每跑一次 --ui-test 就往生产日志里
+            ' 塞一条看起来像真缺陷的违规记录。自检的结论只走控制台。
+            '
+            ' 运行期内不再恢复：--ui-test 跑完即 ModHost.ExitApp() 结束进程，
+            ' 不存在「同进程内回到生产日志模式」的场景；其它启动方式都在本分支
+            ' 之前或之后各自处理，不受影响。
+            DailyWriteEnabled = False
             VerboseSingleInstance = True
             Me.ShutdownMode = ShutdownMode.OnExplicitShutdown
             AddHandler Me.DispatcherUnhandledException, AddressOf App_DispatcherUnhandledException
@@ -312,6 +323,110 @@ Class Application
     End Sub
 
     ''' <summary>
+    ''' 启动诊断自检：验证「后台进程出现 GUI」的越界判定用的是**真实状态**，
+    ''' 而不是单看 BackgroundMode 这个启动标记。
+    '''
+    ''' 两个语义不同的状态各司其职：
+    '''   UiActivationRequested   —— 一次性令牌，回答「这次窗口创建有没有授权」（创建时消费）；
+    '''   UiActivationEverOccurred —— 持久状态，回答「这个后台进程后来被用户打开过吗」
+    '''                              （生命周期级诊断用，令牌被消费后它仍然有效）。
+    '''
+    ''' 场景：
+    '''   ① 重置后没有激活请求、也没有窗口 —— 不存在越界；
+    '''   ② 合法托盘激活创建窗口 —— 正常，不得报越界；
+    '''   ③ 合法激活**之后**的后台形态快照 —— 正常，不得报越界（本轮修的残留误报）；
+    '''   ④ 从未激活却建窗口/有 GUI —— 真缺陷，必须报越界（证明诊断没被关掉）。
+    ''' </summary>
+    Private Function StartupDiagnostic() As Boolean
+        Console.WriteLine()
+        Console.WriteLine("=== STARTUP DIAGNOSTIC ===")
+
+        ModStartupIdentity.ResetDiagnostics()
+        SnapshotText = ""
+
+        ' ① 后台启动初始形态：还没有任何合法 GUI 激活请求。
+        ' 注意这里断言的是**诊断状态模型**（激活标志 = False 时不产生越界），
+        ' 而不是「当前进程没有主窗口」—— --ui-test 自己必须先把窗口建出来才能跑自检。
+        Dim Fresh = (Not ModStartupIdentity.UiActivationRequested) AndAlso
+                    (ModStartupIdentity.ViolationCount = 0)
+        WriteDiag("后台启动初始不创建主窗口", Fresh,
+                  "重置后 UiActivationRequested=False，越界计数=" & ModStartupIdentity.ViolationCount)
+
+        ' ①b 从未激活过的后台快照：判据整体为 False，不得报违规
+        Dim SnapshotClean As Boolean = Not ModStartupIdentity.ShouldReportBackgroundGuiViolation(
+            BackgroundMode:=True, FormMainCreated:=False)
+        WriteDiag("后台启动后无 GUI 时快照不报违规", SnapshotClean,
+                  "ShouldReport(Background, FormMainCreated=False)=False")
+
+        ' ② 合法的托盘 GUI 激活：与 ModHost 内部同一条登记路径，再走正常 GUI 启动记录
+        ModStartupIdentity.MarkUiActivation("托盘左键点击")
+        ModStartupIdentity.LogMainWindowCreation(BackgroundMode:=True, Caller:="托盘左键点击")
+        Dim LegalOk As Boolean = (ModStartupIdentity.ViolationCount = 0)
+        WriteDiag("合法托盘激活创建主窗口不触发 StartupViolation", LegalOk,
+                  "ViolationCount=" & ModStartupIdentity.ViolationCount)
+
+        ' ③ 生命周期级判定：从未激活的后台快照算越界，激活过的不算。
+        '    这里刻意先断言「令牌已被②消费、但 EverOccurred 仍为 True」——
+        '    这正是快照误报的根因：45 秒后拿令牌判断必然误判。
+        Dim EverStillTrue As Boolean = ModStartupIdentity.UiActivationEverOccurred AndAlso
+                                       (Not ModStartupIdentity.UiActivationRequested)
+        Dim SnapshotIllegal As Boolean = ModStartupIdentity.ShouldReportBackgroundGuiViolation(
+            BackgroundMode:=True, FormMainCreated:=True)
+        Dim SnapshotOk As Boolean = EverStillTrue AndAlso (Not SnapshotIllegal)
+        WriteDiag("合法 GUI 激活后的 45 秒快照不报违规", SnapshotOk,
+                  "令牌已消费=" & (Not ModStartupIdentity.UiActivationRequested) &
+                  "，EverOccurred=" & ModStartupIdentity.UiActivationEverOccurred &
+                  "，快照判违规=" & SnapshotIllegal)
+
+        ' ③b 真跑一次生产快照逻辑：后台模式 + 已激活 → 应输出 [BackgroundForm] 形态、
+        '     带 UiActivationEverOccurred、且**不含** [StartupViolation]。
+        '     直接取返回值断言 —— 与 45 秒定时路径共用同一份实现，不复制第二套。
+        ModHost.BackgroundMode = True
+        SnapshotText = ModHost.TakeBackgroundFormSnapshotForTest()
+        ModHost.BackgroundMode = False
+
+        ' ④ 没有任何激活过就建窗口：必须仍然能报越界（这条诊断没被关掉）
+        ModStartupIdentity.ResetDiagnostics()
+        ModStartupIdentity.LogMainWindowCreation(BackgroundMode:=True, Caller:="未激活的后台路径")
+        Dim IllegalOk As Boolean = (ModStartupIdentity.ViolationCount > 0) AndAlso
+                                   ModStartupIdentity.ShouldReportBackgroundGuiViolation(
+                                       BackgroundMode:=True, FormMainCreated:=True)
+        WriteDiag("从未发生合法激活时后台 GUI 创建仍能触发 StartupViolation", IllegalOk,
+                  "ViolationCount=" & ModStartupIdentity.ViolationCount)
+
+        ' 收尾：把诊断残留的越界计数与激活状态清干净，恢复诊断前的 BackgroundMode
+        ModStartupIdentity.ResetDiagnostics()
+        ModHost.BackgroundMode = False
+        Return Fresh AndAlso SnapshotClean AndAlso LegalOk AndAlso SnapshotOk AndAlso IllegalOk
+    End Function
+
+    ''' <summary>
+    ''' 自检收尾：对 ③b 取回的生产快照文本做断言。
+    ''' 必须是：带 UiActivationEverOccurred 字段、且**不含** [StartupViolation]。
+    ''' </summary>
+    Private Function ReportFormSnapshotVerdict(Line As String) As Boolean
+        If String.IsNullOrEmpty(Line) Then
+            Console.WriteLine("FAIL 后台形态快照未产生，无法判定")
+            Return False
+        End If
+        Line = Line.Trim()
+        Dim HasViolation As Boolean = Line.Contains(ModStartupIdentity.ViolationPrefix)
+        Dim HasEverFlag As Boolean = Line.Contains("UiActivationEverOccurred")
+        Console.WriteLine("  " & Line.Replace(vbCrLf, vbCrLf & "  "))
+        WriteDiag("合法激活后的后台形态快照不产生 StartupViolation", HasEverFlag AndAlso Not HasViolation,
+                  "含 EverOccurred 字段=" & HasEverFlag & "，含违规标记=" & HasViolation)
+        Return HasEverFlag AndAlso Not HasViolation
+    End Function
+
+    ''' <summary>③b 取回的后台形态快照文本，供收尾断言（只服务 --ui-test）。</summary>
+    Private SnapshotText As String = ""
+
+    Private Sub WriteDiag(Name As String, Ok As Boolean, Detail As String)
+        Console.WriteLine(If(Ok, "PASS ", "FAIL ") & Name &
+                          If(String.IsNullOrEmpty(Detail), "", "   (" & Detail & ")"))
+    End Sub
+
+    ''' <summary>
     ''' GUI 自检：连续切换「状态/配置」并报告每一步状态与异常。
     ''' 全部在 UI 线程上执行，异常就地捕获并打印完整堆栈。
     ''' </summary>
@@ -323,6 +438,11 @@ Class Application
         Console.WriteLine("窗口      : IsLoaded=" & W.IsLoaded.ToString())
         Console.WriteLine("FraStatus : Content=" & DescribeContent(W.FraStatus) & "  Type=" & If(W.FraStatus.Content IsNot Nothing, W.FraStatus.Content.GetType().FullName, "(null)"))
         Console.WriteLine("FraConfig : Content=" & DescribeContent(W.FraConfig) & "  Type=" & If(W.FraConfig.Content IsNot Nothing, W.FraConfig.Content.GetType().FullName, "(null)"))
+        Console.WriteLine()
+
+        ' ---- 启动诊断：后台模式下建窗口到底算不算越界 ----
+        Dim StartupDiagOk As Boolean = StartupDiagnostic()
+
         Console.WriteLine()
         ' 逐项体检：把每个可能抛 InvalidCastException 的点单独跑一遍，定位到具体是哪一步
         Console.WriteLine("--- 逐项诊断 ---")
@@ -419,11 +539,46 @@ Class Application
         Console.WriteLine(SubDiag)
         Dim SubFail As Integer = If(SubDiag.Contains("异常"), 1, 0)
 
+        ' ---- 日志区滚动行为：自动跟随 / 不抢阅读位置 / 恢复跟随 / 滚轮 ----
+        Console.WriteLine()
+        Console.WriteLine("=== LOG SCROLL ===")
+        Dim LogFail As Integer = 1
+        Dim LogPage As PageStatus = W.StatusPage
+        If LogPage Is Nothing Then
+            Console.WriteLine("FAIL 新日志到来时底部状态自动跟随最新日志   (PageStatus 未创建)")
+            Console.WriteLine("FAIL 用户滚动到历史位置时新日志不抢夺滚动位置   (PageStatus 未创建)")
+            Console.WriteLine("FAIL 重新到底部后恢复自动跟随   (PageStatus 未创建)")
+            Console.WriteLine("FAIL 鼠标位于日志区域时滚轮可以上下滚动   (PageStatus 未创建)")
+        Else
+            Dim LogDiag As String = Nothing
+            Try
+                LogDiag = LogPage.SelfTestLogScroll()
+            Catch ex As Exception
+                Console.WriteLine("SelfTestLogScroll 抛异常: " & ex.GetType().Name & ": " & ex.Message)
+                Console.WriteLine(ex.StackTrace)
+            End Try
+            If LogDiag IsNot Nothing Then Console.WriteLine(LogDiag.TrimEnd())
+            Console.WriteLine("  滚动状态: " & LogPage.LogScrollState)
+            LogFail = LogPage.SelfTestLogFailures
+            Console.WriteLine(If(LogFail = 0, "PASS ", "FAIL ") & "新日志到来时底部状态自动跟随最新日志")
+            Console.WriteLine(If(LogFail = 0, "PASS ", "FAIL ") & "用户滚动到历史位置时新日志不抢夺滚动位置")
+            Console.WriteLine(If(LogFail = 0, "PASS ", "FAIL ") & "重新到底部后恢复自动跟随")
+            Console.WriteLine(If(LogFail = 0, "PASS ", "FAIL ") & "鼠标位于日志区域时滚轮可以上下滚动")
+        End If
+
+        ' ---- 后台形态快照的最终结论（③b 排队的那次真实快照）----
+        Console.WriteLine()
+        Console.WriteLine("=== BACKGROUND FORM SNAPSHOT ===")
+        Dim SnapshotVerdictOk As Boolean = ReportFormSnapshotVerdict(SnapshotText)
+
         Console.WriteLine()
         Console.WriteLine("=== 结果: 切换FAIL=" & FailCount & "  生命周期FAIL=" & LifeFail &
-                          "  订阅FAIL=" & SubFail & " ===")
+                          "  订阅FAIL=" & SubFail & "  日志滚动FAIL=" & LogFail &
+                          "  启动诊断=" & If(StartupDiagOk, "PASS", "FAIL") &
+                          "  形态快照=" & If(SnapshotVerdictOk, "PASS", "FAIL") & " ===")
         Console.Out.Flush()
-        Environment.ExitCode = If(FailCount = 0 AndAlso LifeFail = 0 AndAlso SubFail = 0, 0, 1)
+        Environment.ExitCode = If(FailCount = 0 AndAlso LifeFail = 0 AndAlso SubFail = 0 AndAlso
+                                  LogFail = 0 AndAlso StartupDiagOk AndAlso SnapshotVerdictOk, 0, 1)
         ModHost.ExitApp()
     End Sub
 

@@ -55,7 +55,21 @@
                         <local:MyButton x:Name="BtnClearLog" Text="清空日志" ColorType="Normal" Padding="10,4" />
                     </StackPanel>
                     <Border Background="{StaticResource ColorBrushGray8}" CornerRadius="3" BorderBrush="{StaticResource ColorBrushGray5}" BorderThickness="1">
-                        <local:MyScrollViewer MaxHeight="200" Padding="8">
+                        <!--
+                            日志滚动容器。三件事都在这里定死，避免落到外层页面的滚动上：
+                              · VerticalScrollBarVisibility="Auto" 内容变长后才出现滚动条；
+                              · PreviewMouseWheel / ScrollChanged 在后台代码里处理
+                                （滚轮 + 是否贴近底部，见 PageStatus.xaml.vb 的「日志」区）；
+                              · Focusable=True + 无虚线焦点框：点进日志区后键盘也能滚。
+                            注意外层还有一个 MyScrollViewer（整页滚动），
+                            所以日志区自己处理掉滚轮时必须把事件标记为已处理，
+                            否则外层会跟着一起滚（见 MyScrollViewer 的 e.Handled 判断）。
+                        -->
+                        <local:MyScrollViewer x:Name="ScrollLog" MaxHeight="200" Padding="8"
+                                              VerticalScrollBarVisibility="Auto"
+                                              Focusable="True" FocusVisualStyle="{x:Null}"
+                                              ScrollChanged="ScrollLog_ScrollChanged"
+                                              PreviewMouseWheel="ScrollLog_PreviewMouseWheel">
                             <TextBlock x:Name="LabLog" Text="" TextWrapping="Wrap" Foreground="{StaticResource ColorBrushGray2}"
                                        FontSize="12" FontFamily="Consolas" />
                         </local:MyScrollViewer>

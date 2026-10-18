@@ -9,6 +9,13 @@ Public Class MyScrollViewer
 
     Private RealOffset As Double
     Private Sub MyScrollViewer_PreviewMouseWheel(sender As Object, e As MouseWheelEventArgs) Handles Me.PreviewMouseWheel
+        ' 已经被**内层**滚动容器处理掉的滚轮事件不要再处理一次。
+        ' PreviewMouseWheel 是隧道事件，会先从外向内一路经过所有祖先，
+        ' 而 VB 的 Handles 子句编译出来带 handledEventsToo:=true，
+        ' 因此内层标记 Handled 之后外层**照样**会被调用 —— 结果就是
+        ' 「鼠标在日志区里滚动时，日志滚了、整页也跟着滚」。
+        ' 判定放在最前面：内层既然已经消费，外层就什么都不该做。
+        If e.Handled Then Return
         If e.Delta = 0 OrElse ActualHeight = 0 OrElse ScrollableHeight = 0 Then Return
         Dim SourceType = e.Source.GetType
         If Content.TemplatedParent Is Nothing AndAlso (
@@ -25,13 +32,41 @@ Public Class MyScrollViewer
         AniStart(
             AaDouble(
             Sub(AnimDelta As Double)
-                RealOffset = (RealOffset + AnimDelta).Clamp(0, ExtentHeight - ActualHeight)
-                ScrollToVerticalOffset(RealOffset)
+                ScrollToVerticalOffset(ClampOffset(RealOffset + AnimDelta))
             End Sub, Delta * DeltaMult, 300,, New AniEaseOutFluent(6)))
     End Sub
+
+    ''' <summary>
+    ''' 立即（不做动画）跳到**绝对**偏移。
+    ''' 日志区用它而不是增量：动画在飞的时候 RealOffset 是动画基准值，
+    ''' 按「增量 + 夹取」算出来的目标会偏（实测只动了 16px）。
+    ''' 这里也不再自己夹取 —— ScrollToVerticalOffset 本身就会按当前 extent 夹到合法范围，
+    ''' 自己夹反而会拿过期的 ExtentHeight 算出错误目标。
+    ''' </summary>
+    Public Sub SnapVerticalOffsetTo(Offset As Double)
+        AniStopAll()
+        ' 先把待办布局结算掉：偏移是相对当前 extent 夹取的，
+        ' 布局还没跑时设置偏移会落在一个过期范围里（实测滚了等于没滚）。
+        UpdateLayout()
+        RealOffset = Offset
+        ScrollToVerticalOffset(Offset)
+    End Sub
+
+    ''' <summary>把偏移夹在合法范围内（与动画路径共用同一套边界）。</summary>
+    Private Function ClampOffset(Offset As Double) As Double
+        Return Offset.Clamp(0, ExtentHeight - ActualHeight)
+    End Function
     Private Sub MyScrollViewer_ScrollChanged(sender As Object, e As ScrollChangedEventArgs) Handles Me.ScrollChanged
+        ' 自动滚动期间不要用偏移变化回写 RealOffset：
+        ' 那些变化是程序自己造成的，回写会把下一次动画的基准带偏。
+        If AutoScrolling Then Return
         RealOffset = VerticalOffset
     End Sub
+
+    ''' <summary>
+    ''' 由使用方（日志区）在自动贴底期间置位：告诉本控件当前偏移不是用户操作的结果。
+    ''' </summary>
+    Public Property AutoScrolling As Boolean = False
 
     Public ScrollBar As MyScrollBar
     Private Sub Load() Handles Me.Loaded
