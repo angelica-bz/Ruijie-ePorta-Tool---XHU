@@ -126,7 +126,7 @@ Public Module ModStartup
         Try
             Using Proc As New Process()
                 Proc.StartInfo = New ProcessStartInfo With {
-                    .FileName = "schtasks",
+                    .FileName = Path.Combine(Environment.SystemDirectory, "schtasks.exe"),
                     .Arguments = Args,
                     .UseShellExecute = False,
                     .CreateNoWindow = True,
@@ -134,15 +134,13 @@ Public Module ModStartup
                     .RedirectStandardError = True
                 }
                 Proc.Start()
-                Dim Out As String = Proc.StandardOutput.ReadToEnd()
-                Dim Err As String = Proc.StandardError.ReadToEnd()
-                Proc.WaitForExit(15000)
-                Dim Code As Integer = -1
-                Try
-                    Code = Proc.ExitCode
-                Catch
-                End Try
-                Return (Out & If(String.IsNullOrWhiteSpace(Err), "", vbCrLf & Err), Code)
+                Dim Output = Proc.StandardOutput.ReadToEndAsync()
+                Dim Errors = Proc.StandardError.ReadToEndAsync()
+                If Not Proc.WaitForExit(15000) Then
+                    Proc.Kill()
+                    Return ("计划任务操作超时", -1)
+                End If
+                Return (Output.Result & vbCrLf & Errors.Result, Proc.ExitCode)
             End Using
         Catch ex As Exception
             Return ("EXCEPTION: " & ex.Message, -1)
@@ -216,7 +214,7 @@ Public Module ModStartup
     End Function
 
     Private Function WriteTaskXmlFile() As String
-        Dim XmlPath As String = Path.Combine(Path.GetTempPath(), "ruijie_startup_task.xml")
+        Dim XmlPath As String = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") & ".xml")
         IO.File.WriteAllText(XmlPath, BuildTaskXml(), Encoding.Unicode)
         Return XmlPath
     End Function
@@ -245,42 +243,40 @@ Public Module ModStartup
     ''' 没有 &lt;RunLevel&gt; 元素，因为 LeastPrivilege 正是默认值。
     ''' 因此这里不能要求某个元素「必须出现」，而要检查「不能是错的值」。
     ''' </summary>
+    Friend Function InspectTask(Xml As String) As StartupState
+        Try
+            Dim Doc = System.Xml.Linq.XDocument.Parse(Xml)
+            Dim Ns = Doc.Root.Name.Namespace
+            If Doc.Root.Element(Ns + "Actions").Elements().Count() <> 1 OrElse
+               Doc.Root.Element(Ns + "Triggers").Elements().Count() <> 1 Then Return StartupState.Invalid
+            Dim Settings = Doc.Root.Element(Ns + "Settings")
+            Dim Trigger = Doc.Root.Element(Ns + "Triggers").Element(Ns + "LogonTrigger")
+            Dim Exec = Doc.Root.Element(Ns + "Actions").Element(Ns + "Exec")
+            Dim Principal = Doc.Root.Element(Ns + "Principals").Element(Ns + "Principal")
+            If Not String.Equals(Exec.Element(Ns + "Command").Value.Trim(""""c), PathExe, StringComparison.OrdinalIgnoreCase) OrElse
+               Not String.Equals(Exec.Element(Ns + "WorkingDirectory").Value.TrimEnd("\"c),
+                                 PathExeFolder.TrimEnd("\"c), StringComparison.OrdinalIgnoreCase) Then Return StartupState.Outdated
+            For Each Identity In {Trigger.Element(Ns + "UserId")?.Value, Principal.Element(Ns + "UserId")?.Value}
+                If String.IsNullOrEmpty(Identity) OrElse
+                   (Not Identity.Equals(CurrentUserName(), StringComparison.OrdinalIgnoreCase) AndAlso
+                    Not Identity.Equals(CurrentUserSid(), StringComparison.OrdinalIgnoreCase)) Then Return StartupState.Invalid
+            Next
+            If Settings.Element(Ns + "Enabled")?.Value = "false" OrElse Trigger.Element(Ns + "Enabled")?.Value = "false" OrElse
+               Trigger.Element(Ns + "Delay")?.Value <> LogonDelay OrElse
+               Exec.Element(Ns + "Arguments")?.Value <> "--background" OrElse
+               Settings.Element(Ns + "MultipleInstancesPolicy")?.Value <> "IgnoreNew" OrElse
+               Principal.Element(Ns + "LogonType")?.Value <> "InteractiveToken" OrElse
+               Principal.Element(Ns + "RunLevel")?.Value = "HighestAvailable" Then Return StartupState.Invalid
+            Return StartupState.Installed
+        Catch
+            Return StartupState.Invalid
+        End Try
+    End Function
+
     Public Function GetState() As StartupState
-        If Not IsTaskRegistered() Then Return StartupState.NotInstalled
-
-        Dim Xml As String = GetTaskXml()
-        If String.IsNullOrEmpty(Xml) Then Return StartupState.Invalid
-
-        ' exe 路径：程序被移动 / 改名 / 换目录后这里会不匹配
-        If Xml.IndexOf(PathExe, StringComparison.OrdinalIgnoreCase) < 0 Then
-            Return StartupState.Outdated
-        End If
-
-        ' 必须存在的元素
-        Dim MustExist As String() = {
-            "<LogonTrigger>",
-            "<Delay>" & LogonDelay & "</Delay>",
-            "<LogonType>InteractiveToken</LogonType>",
-            "<Arguments>--background</Arguments>",
-            "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
-            PathExeFolder.TrimEnd("\"c)
-        }
-        For Each S In MustExist
-            If Xml.IndexOf(S, StringComparison.OrdinalIgnoreCase) < 0 Then Return StartupState.Invalid
-        Next
-
-        ' 必须**不**出现的元素（出现了就说明被改坏 / 需要提权 / 会弹 UAC）
-        Dim MustNotExist As String() = {
-            "<RunLevel>HighestAvailable</RunLevel>",
-            "<LogonType>Password</LogonType>",
-            "<LogonType>S4U</LogonType>",
-            "<LogonType>ServiceAccount</LogonType>"
-        }
-        For Each S In MustNotExist
-            If Xml.IndexOf(S, StringComparison.OrdinalIgnoreCase) >= 0 Then Return StartupState.Invalid
-        Next
-
-        Return StartupState.Installed
+        Dim Xml = GetTaskXml()
+        If String.IsNullOrWhiteSpace(Xml) Then Return StartupState.NotInstalled
+        Return InspectTask(Xml)
     End Function
 
     ''' <summary>任务是否处于可用的正确状态。</summary>
@@ -299,8 +295,9 @@ Public Module ModStartup
 
     ''' <summary>用 schtasks + XML 注册（或覆盖更新）本用户的登录任务。</summary>
     Private Function RegisterTask() As Boolean
+        Dim XmlPath As String = Nothing
         Try
-            Dim XmlPath As String = WriteTaskXmlFile()
+            XmlPath = WriteTaskXmlFile()
             Dim R = RunSchtasks("/create /tn """ & TaskName() & """ /xml """ & XmlPath & """ /f")
             If R.Code = 0 Then Return True
             Log("[Startup] 注册任务失败(exit=" & R.Code & "): " & R.Out.Trim())
@@ -308,6 +305,14 @@ Public Module ModStartup
         Catch ex As Exception
             Log(ex, "[Startup] 注册任务异常")
             Return False
+        Finally
+            If XmlPath IsNot Nothing Then
+                Try
+                    File.Delete(XmlPath)
+                Catch ex As IOException
+                    Log(ex, "清理计划任务临时文件失败")
+                End Try
+            End If
         End Try
     End Function
 
@@ -323,14 +328,15 @@ Public Module ModStartup
     ''' </summary>
     Public Function RelaunchElevated(Args As String) As Boolean
         Try
-            Process.Start(New ProcessStartInfo With {
+            Using Helper = Process.Start(New ProcessStartInfo With {
                 .FileName = PathExe,
                 .Arguments = Args,
                 .UseShellExecute = True,
                 .Verb = "runas",
                 .WorkingDirectory = PathExeFolder
             })
-            Return True
+                Return Helper IsNot Nothing AndAlso Helper.WaitForExit(45000) AndAlso Helper.ExitCode = 0
+            End Using
         Catch ex As Exception
             Log(ex, "[Startup] 提权被取消或失败")
             Return False
@@ -393,9 +399,13 @@ Public Module ModStartup
     ''' 开机自启是否已生效。
     ''' 以**实际任务状态**为准；旧 Run 键存在（回退态）也算已启用。
     ''' </summary>
-    Public Function IsEnabled() As Boolean
+    Public Function IsAutoStartEnabled() As Boolean
         If IsTaskReady() Then Return True
-        Return IsRunKeyPresent()
+        Using Key = Registry.CurrentUser.OpenSubKey(RunKeyPath, False)
+            Dim Expected = """" & PathExe & """ --background"
+            Return Key IsNot Nothing AndAlso String.Equals(TryCast(Key.GetValue(RunKeyName), String),
+                                                           Expected, StringComparison.OrdinalIgnoreCase)
+        End Using
     End Function
 
     ''' <summary>
@@ -423,7 +433,7 @@ Public Module ModStartup
         ' 非提权失败 -> 提权回退（仅一次）
         If Not IsElevated() Then
             If RelaunchElevated("--apply-startup") Then
-                Return EnableResult.ElevationPending
+                Return If(IsTaskReady(), EnableResult.Registered, EnableResult.FallbackToRun)
             End If
         End If
 
@@ -446,7 +456,7 @@ Public Module ModStartup
 
         DeleteRunKey()
         CleanupLegacyShortcut()
-        Return Not IsTaskRegistered()
+        Return Not IsTaskRegistered() AndAlso Not IsRunKeyPresent()
     End Function
 
     ''' <summary>
@@ -461,13 +471,12 @@ Public Module ModStartup
                 Return 0
             End If
             ' 提权后仍失败：保住回退路径
-            SetRunKey(True)
-            Return 1
+            Return If(SetRunKey(True), 0, 1)
         Else
             If Not RemoveTask() Then Return 1
             DeleteRunKey()
             CleanupLegacyShortcut()
-            Return 0
+            Return If(IsRunKeyPresent() OrElse IsTaskRegistered(), 1, 0)
         End If
     End Function
 

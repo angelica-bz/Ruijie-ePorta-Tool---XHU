@@ -7,10 +7,7 @@ Public Class PageStatus
     Private Cfg As Dictionary(Of String, Object)
     Private Monitor As NetworkMonitor
     Private LogLineCount As Integer = 0
-    Private LastStatus As Nullable(Of Boolean) = Nothing
-    Private LastSchool As Nullable(Of Boolean) = Nothing
     Private NotifiedConnection As Boolean = False
-    Private _MonitorHandlersAttached As Boolean = False
 
     Private Sub Page_Loaded(sender As Object, e As RoutedEventArgs) Handles Me.Loaded
         Cfg = SharedCfg
@@ -23,9 +20,7 @@ Public Class PageStatus
 
         ChkAutoReconnect.Checked = GetDictBool(GetFunctionDict(Cfg), ConfigKeys.AutoReconnect, False)
 
-        ChkAutoStart.Checked = IsEnabled()
-
-        RunInNewThread(Sub() CleanOldLogs(7), "LogCleaner", ThreadPriority.Lowest)
+        If Not Application.SelfTest Then RefreshStartup()
         StartMonitor()
     End Sub
 
@@ -64,70 +59,56 @@ Public Class PageStatus
         ' 换了监控实例（或首次）先解除旧订阅，避免旧实例继续回调本页
         DetachMonitorHandlers()
 
-        Dim Snap = Monitor.GetSnapshot()
-
-        UpdateStatus(Snap.Connected)
-
-        If Snap.SchoolReachable.HasValue Then
-            UpdateSchoolStatus(Snap.SchoolReachable.Value)
-        End If
-
-        For Each msg In Snap.Logs
-            AppendLog(msg, writeToFile:=False)
-        Next
-
-        AddHandler Monitor.LogMessage, AddressOf OnMonitorLogMessage
-        AddHandler Monitor.StatusChanged, AddressOf OnMonitorStatusChanged
-        AddHandler Monitor.SchoolStatusChanged, AddressOf OnMonitorSchoolStatusChanged
         _SubscribedMonitor = Monitor
-        _MonitorHandlersAttached = True
+        AddHandler Monitor.Changed, AddressOf OnMonitorChanged
+        RenderSnapshot()
     End Sub
 
-    ''' <summary>
-    ''' 解除所有监控订阅。
-    ''' 原实现只把 _MonitorHandlersAttached 置 False、Monitor 置 Nothing，
-    ''' **从不调用 RemoveHandler** —— 订阅关系仍然挂在 NetworkMonitor 上，
-    ''' 而 NetworkMonitor 是应用级长生命周期对象，于是：
-    '''   · 页面被卸载后仍在接收并处理日志/状态事件
-    '''   · 再次 Loaded 时守卫已被重置，会**重复订阅**，日志与状态刷新成倍触发
-    ''' 现在把三处订阅按名解除。
-    ''' </summary>
+    Private _LastLogId As Long
+    Private _RefreshQueued As Integer
+
     Private Sub DetachMonitorHandlers()
-        If _SubscribedMonitor Is Nothing Then
-            _MonitorHandlersAttached = False
-            Return
-        End If
-        Try
-            RemoveHandler _SubscribedMonitor.LogMessage, AddressOf OnMonitorLogMessage
-            RemoveHandler _SubscribedMonitor.StatusChanged, AddressOf OnMonitorStatusChanged
-            RemoveHandler _SubscribedMonitor.SchoolStatusChanged, AddressOf OnMonitorSchoolStatusChanged
-        Catch ex As Exception
-            Log(ex, "[PageStatus] 解除监控订阅失败")
-        End Try
+        If _SubscribedMonitor Is Nothing Then Return
+        RemoveHandler _SubscribedMonitor.Changed, AddressOf OnMonitorChanged
         _SubscribedMonitor = Nothing
-        _MonitorHandlersAttached = False
     End Sub
 
 #End Region
 
-#Region "监控事件处理（具名方法，便于成对 RemoveHandler）"
+#Region "状态快照"
 
-    Private Sub OnMonitorLogMessage(msg As String)
-        RunInUi(Sub() AppendLog(msg, writeToFile:=False))
+    Private Sub OnMonitorChanged()
+        If Interlocked.Exchange(_RefreshQueued, 1) = 0 Then
+            Dispatcher.InvokeAsync(Sub()
+                                       Interlocked.Exchange(_RefreshQueued, 0)
+                                       RenderSnapshot()
+                                   End Sub)
+        End If
     End Sub
 
-    Private Sub OnMonitorStatusChanged(connected As Boolean)
-        RunInUi(Sub() UpdateStatus(connected))
+    Private Sub RenderSnapshot()
+        If _SubscribedMonitor Is Nothing Then Return
+        Dim Snap = _SubscribedMonitor.GetSnapshot()
+        UpdateStatus(Snap.Connected)
+        LabStatus.Text = Snap.Status
+        If Not Snap.Connected AndAlso (Not Snap.SchoolReachable.HasValue OrElse Snap.Busy OrElse
+            Snap.Status.Contains("未确认") OrElse Snap.Status.Contains("等待")) Then
+            ShapeStatusDot.Fill = Brushes.DarkOrange
+        End If
+        If Snap.SchoolReachable.HasValue Then UpdateSchoolStatus(Snap.SchoolReachable.Value)
+        LabInternet.Text = If(Not Snap.Internet.HasValue, "未知", If(Snap.Internet.Value, "可达", "未确认"))
+        BtnConnect.IsEnabled = Not Snap.Busy
+        BtnDisconnect.IsEnabled = True
+        Dim Unseen = CInt(Math.Min(Snap.Logs.Length, Math.Max(0L, Snap.LogId - _LastLogId)))
+        For Each Msg In Snap.Logs.Skip(Snap.Logs.Length - Unseen)
+            AppendLog(Msg, False)
+        Next
+        _LastLogId = Snap.LogId
     End Sub
 
-    Private Sub OnMonitorSchoolStatusChanged(reachable As Boolean)
-        RunInUi(Sub() UpdateSchoolStatus(reachable))
-    End Sub
-
-    ''' <summary>供自检使用：当前实际生效的订阅数量（0 或 3）。</summary>
-    Public ReadOnly Property MonitorHandlerCount As Integer
+    Friend ReadOnly Property MonitorHandlerCount As Integer
         Get
-            Return If(_SubscribedMonitor Is Nothing, 0, 3)
+            Return If(_SubscribedMonitor Is Nothing, 0, _SubscribedMonitor.SubscriberCount)
         End Get
     End Property
 
@@ -143,7 +124,7 @@ Public Class PageStatus
             Dim AfterDetach As Integer = MonitorHandlerCount
             StartMonitor()
             Dim AfterAttach As Integer = MonitorHandlerCount
-            Dim Ok As Boolean = (AfterDetach = 0 AndAlso AfterAttach = 3)
+            Dim Ok As Boolean = (AfterDetach = 0 AndAlso AfterAttach = 1)
             Sb.AppendLine("  第 " & R & " 轮  解除后=" & AfterDetach & "  重新订阅后=" & AfterAttach &
                           If(Ok, "   OK", "   <<< 异常"))
         Next
@@ -159,7 +140,14 @@ Public Class PageStatus
     ''' 只被 --ui-test 调用。②刻意**显式先离开底部**，
     ''' 否则该断言会依赖它自己前面的执行历史，不再成立。
     ''' </summary>
-    Public Function SelfTestLogScroll() As String
+    Private Function SendWheel(Delta As Integer) As Boolean
+        Dim Args As New MouseWheelEventArgs(Mouse.PrimaryDevice, Environment.TickCount, Delta) With {
+            .RoutedEvent = Mouse.PreviewMouseWheelEvent}
+        LabLog.RaiseEvent(Args)
+        Return Args.Handled
+    End Function
+
+    Friend Function SelfTestLogScroll() As String
         Dim Sb As New Text.StringBuilder()
         Dim Q As New Queue(Of Action)()
         _SelfTestLogFailures = 0
@@ -215,10 +203,10 @@ Public Class PageStatus
         Q.Enqueue(Sub() ScrollLogToBottom())
         Q.Enqueue(Sub() SetLogOffsetForTest(ScrollLog.ScrollableHeight / 2))
         Q.Enqueue(Sub() WheelMid = ScrollLog.VerticalOffset)                       ' 落定后再取起点
-        Q.Enqueue(Sub() ConsumedUp = ScrollLogWithWheel(-120, Animated:=False))    ' 反向 = 向上（更早）
+        Q.Enqueue(Sub() ConsumedUp = SendWheel(120))    ' 反向 = 向上（更早）
         Q.Enqueue(Sub() WheelUp = ScrollLog.VerticalOffset)
         Q.Enqueue(Sub() WheelUp = ScrollLog.VerticalOffset)                        ' 再等一轮，确保落定
-        Q.Enqueue(Sub() ConsumedDown = ScrollLogWithWheel(120, Animated:=False))   ' 正向 = 向下（更新）
+        Q.Enqueue(Sub() ConsumedDown = SendWheel(-120))   ' 正向 = 向下（更新）
         Q.Enqueue(Sub() WheelDown = ScrollLog.VerticalOffset)
         Q.Enqueue(Sub() WheelDown = ScrollLog.VerticalOffset)
         Q.Enqueue(Sub()
@@ -344,7 +332,6 @@ Public Class PageStatus
 #Region "状态刷新"
 
     Private Sub UpdateStatus(connected As Boolean)
-        LastStatus = connected
         If connected Then
             ShapeStatusDot.Fill = New SolidColorBrush(Color.FromRgb(&H4C, &HAF, &H50))
             LabStatus.Text = "已连接"
@@ -362,7 +349,6 @@ Public Class PageStatus
     End Sub
 
     Private Sub UpdateSchoolStatus(reachable As Boolean)
-        LastSchool = reachable
         LabSchoolStatus.Text = If(reachable, "可达", "不可达")
     End Sub
 
@@ -370,103 +356,12 @@ Public Class PageStatus
 
 #Region "按钮事件"
 
-    Private IsConnecting As Boolean = False
-
     Private Sub BtnConnect_Click(sender As Object, e As MouseButtonEventArgs) Handles BtnConnect.Click
-        If IsConnecting Then Return
-        IsConnecting = True
-        BtnConnect.Text = "连接中…"
-        BtnConnect.IsEnabled = False
-        BtnDisconnect.IsEnabled = False
-        RunInNewThread(
-            Sub()
-                Try
-                    ' 先做本地配置检查：不合格就直接提示，不发无效 HTTP 请求
-                    Dim Context = BuildRuntimeAuthContext()
-                    If Not Context.IsValid Then
-                        RunInUi(Sub()
-                                    AppendLog("[" & GetTimeNow() & "] " & Context.ErrorMessage)
-                                    MessageBox.Show(Context.ErrorMessage, "配置不完整",
-                                                    MessageBoxButton.OK, MessageBoxImage.Warning)
-                                End Sub)
-                        Return
-                    End If
-
-                    RunInUi(Sub() AppendLog("[" & GetTimeNow() & "] 正在获取门户认证参数…"))
-                    ' Dynamic ePortal authentication：发现 → ModAuth → ModCrypto → LoginPayload
-                    Dim Result = Authenticate(Context.Account, Context.ProbeUrl, Context.Server,
-                                              Context.Timeout, Context.BindAddress)
-                    RunInUi(Sub() HandleAuthResult(Result))
-                Catch ex As Exception
-                    RunInUi(Sub()
-                                AppendLog("[" & GetTimeNow() & "] 连接异常: " & ex.Message)
-                            End Sub)
-                Finally
-                    RunInUi(Sub()
-                                BtnConnect.Text = "连接"
-                                BtnConnect.IsEnabled = True
-                                BtnDisconnect.IsEnabled = True
-                                IsConnecting = False
-                            End Sub)
-                End Try
-            End Sub, "Connect")
+        Monitor?.RequestConnection(True)
     End Sub
 
     Private Sub BtnDisconnect_Click(sender As Object, e As MouseButtonEventArgs) Handles BtnDisconnect.Click
-        BtnConnect.IsEnabled = False
-        BtnDisconnect.Text = "断开中…"
-        BtnDisconnect.IsEnabled = False
-        RunInNewThread(
-            Sub()
-                Try
-                    ' 断开只依赖登录成功时拿到的 userIndex（门户协议实测如此）
-                    Dim Result = LogoutAuthenticated()
-                    RunInUi(Sub()
-                                HandleLogoutResult(Result)
-                                BtnDisconnect.Text = "断开"
-                                BtnConnect.IsEnabled = True
-                                BtnDisconnect.IsEnabled = True
-                            End Sub)
-                Catch ex As Exception
-                    RunInUi(Sub()
-                                AppendLog("[" & GetTimeNow() & "] 断开异常: " & ex.Message)
-                                BtnDisconnect.Text = "断开"
-                                BtnConnect.IsEnabled = True
-                                BtnDisconnect.IsEnabled = True
-                            End Sub)
-                End Try
-            End Sub, "Disconnect")
-    End Sub
-
-    ''' <summary>处理动态认证结果（三种情形：已联网 / 登录成功 / 认证失败）。</summary>
-    Private Sub HandleAuthResult(result As AuthenticationResult)
-        Dim Ts As String = GetTimeNow()
-        If result.Success Then
-            ' Payload 为 Nothing 表示 AlreadyOnline：当前无需认证
-            AppendLog("[" & Ts & "] " & result.Message)
-            UpdateStatus(True)
-        Else
-            Dim Msg As String = DescribeFailure(result)
-            AppendLog("[" & Ts & "] 连接失败: " & Msg)
-            UpdateStatus(False)
-            MessageBox.Show(Msg, "认证失败", MessageBoxButton.OK, MessageBoxImage.Error)
-        End If
-    End Sub
-
-    ''' <summary>处理断开结果（成功 / 失败 / 无可用会话）。</summary>
-    Private Sub HandleLogoutResult(result As LogoutResult)
-        Dim Ts As String = GetTimeNow()
-        Select Case result.Status
-            Case PortalLogoutStatus.Success
-                AppendLog("[" & Ts & "] " & result.Message)
-                UpdateStatus(False)
-            Case PortalLogoutStatus.NoSession
-                AppendLog("[" & Ts & "] " & result.Message)
-                MessageBox.Show(result.Message, "无法断开", MessageBoxButton.OK, MessageBoxImage.Warning)
-            Case Else
-                AppendLog("[" & Ts & "] 断开失败: " & result.Message)
-                MessageBox.Show("断开失败: " & result.Message, "错误", MessageBoxButton.OK, MessageBoxImage.Error)
-        End Select
+        Monitor?.RequestConnection(False)
     End Sub
 
 #End Region
@@ -478,61 +373,64 @@ Public Class PageStatus
     ''' 状态以**实际的自启动机制**为准（计划任务，或回退态下的旧 Run 键），
     ''' 不再只是读一个注册表值。
     ''' </summary>
-    Private Sub ChkAutoStart_Change(sender As Object, user As Boolean) Handles ChkAutoStart.Change
-        If Not user Then Return
+    Private Async Sub RefreshStartup(Optional Requested As Boolean? = Nothing)
+        ChkAutoStart.IsEnabled = False
+        Try
+            Dim Message = Await System.Threading.Tasks.Task.Run(
+                Function() As String
+                    If Not Requested.HasValue Then Return ""
+                    If Not Requested.Value Then Return If(ModStartup.Disable(), "", "无法关闭开机自启。")
+                    Select Case ModStartup.Enable()
+                        Case EnableResult.FallbackToRun
+                            Return "计划任务不可用，已使用注册表启动项。"
+                        Case EnableResult.Failed
+                            Return "无法设置开机自启，请检查系统权限。"
+                    End Select
+                    Return ""
+                End Function)
+            ChkAutoStart.Checked = Await System.Threading.Tasks.Task.Run(Function() ModStartup.IsAutoStartEnabled())
+            If Message <> "" Then MessageBox.Show(Message, "开机自启")
+        Catch ex As Exception
+            AppendLog("无法获取开机自启状态。")
+        Finally
+            ChkAutoStart.IsEnabled = True
+        End Try
+    End Sub
 
-        If ChkAutoStart.Checked Then
-            Select Case Enable()          ' ModStartup.Enable()
-                Case EnableResult.AlreadyOk, EnableResult.Registered
-                    ' 成功：无需打扰
-                Case EnableResult.ElevationPending
-                    MessageBox.Show("已请求管理员权限以完成开机自启设置。" & vbCrLf & vbCrLf &
-                                    "请在出现的提示框中允许，随后重新打开本程序确认开关状态。",
-                                    "开机自启", MessageBoxButton.OK, MessageBoxImage.Information)
-                    ' 提权进程可能还在跑，勾选状态稍后会与实际对齐
-                Case EnableResult.FallbackToRun
-                    MessageBox.Show("创建计划任务失败，已回退为使用注册表启动项。" & vbCrLf & vbCrLf &
-                                    "开机自启仍然可用，但启动时机可能比预期晚一些。",
-                                    "开机自启", MessageBoxButton.OK, MessageBoxImage.Warning)
-                Case Else
-                    MessageBox.Show("无法设置开机自启。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning)
-                    ChkAutoStart.Checked = False
-            End Select
-        Else
-            If Not Disable() Then
-                MessageBox.Show("无法关闭开机自启。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning)
-            End If
-            ' 以实际状态回写，避免开关与实际不一致
-            ChkAutoStart.Checked = IsEnabled()
-        End If
+    Private Sub ChkAutoStart_Change(sender As Object, user As Boolean) Handles ChkAutoStart.Change
+        If user AndAlso Not Application.SelfTest Then RefreshStartup(ChkAutoStart.Checked)
+    End Sub
+
+    Private Sub SaveOptions(Enabled As Boolean, Seconds As Integer)
+        Dim Settings = GetFunctionDict(Cfg)
+        Try
+            SaveSettings(GetConfigPath(), Enabled, Seconds)
+            Settings(ConfigKeys.AutoReconnect) = Enabled
+            Settings(ConfigKeys.ReconnectInterval) = Seconds
+            Monitor?.Configure(Enabled, Seconds)
+            AppendLog("[" & GetTimeNow() & "] 自动重连" & If(Enabled, "开启", "关闭") & "，检测间隔 " & Seconds & " 秒")
+        Catch ex As Exception
+            ChkAutoReconnect.Checked = GetDictBool(Settings, ConfigKeys.AutoReconnect, False)
+            Seconds = GetDictInt(Settings, ConfigKeys.ReconnectInterval, 5)
+            MessageBox.Show("无法保存设置，请检查文件权限和配置格式。", "保存失败")
+        End Try
+        LabInterval.Text = Seconds & " 秒"
+        TxtInterval.Text = Seconds.ToString()
     End Sub
 
     Private Sub ChkAutoReconnect_Change(sender As Object, user As Boolean) Handles ChkAutoReconnect.Change
-        If Not user Then Return
-        Dim FunctionCfg = GetFunctionDict(Cfg)
-        If FunctionCfg IsNot Nothing Then
-            FunctionCfg(ConfigKeys.AutoReconnect) = ChkAutoReconnect.Checked
-            WriteCfg(Cfg)
-        End If
+        If user AndAlso Not Application.SelfTest Then SaveOptions(ChkAutoReconnect.Checked, GetDictInt(GetFunctionDict(Cfg), ConfigKeys.ReconnectInterval, 5))
     End Sub
 
     Private Sub BtnApplyInterval_Click(sender As Object, e As MouseButtonEventArgs) Handles BtnApplyInterval.Click
-        Dim Val As Integer
-        If Not Integer.TryParse(TxtInterval.Text, Val) OrElse Val < 1 OrElse Val > 99 Then
-            MessageBox.Show("检测间隔必须为 1 到 99 之间的整数。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning)
-            Dim FunctionCfg2 = GetFunctionDict(Cfg)
-            If FunctionCfg2 IsNot Nothing AndAlso FunctionCfg2.ContainsKey(ConfigKeys.ReconnectInterval) Then
-                TxtInterval.Text = FunctionCfg2(ConfigKeys.ReconnectInterval).ToString()
-            End If
+        If Application.SelfTest Then Return
+        Dim Seconds As Integer
+        If Not Integer.TryParse(TxtInterval.Text, Seconds) OrElse Seconds < 1 OrElse Seconds > 99 Then
+            TxtInterval.Text = GetDictInt(GetFunctionDict(Cfg), ConfigKeys.ReconnectInterval, 5).ToString()
+            MessageBox.Show("检测间隔必须为 1 到 99 之间的整数。", "提示")
             Return
         End If
-        Dim FunctionCfg3 = GetFunctionDict(Cfg)
-        If FunctionCfg3 IsNot Nothing Then
-            FunctionCfg3(ConfigKeys.ReconnectInterval) = Val
-            WriteCfg(Cfg)
-        End If
-        LabInterval.Text = Val & " 秒"
-        AppendLog("[" & GetTimeNow() & "] 检测间隔已更新为 " & Val & " 秒")
+        SaveOptions(ChkAutoReconnect.Checked, Seconds)
     End Sub
 
 #End Region
@@ -651,7 +549,7 @@ Public Class PageStatus
     Private Sub ScrollLog_PreviewMouseWheel(sender As Object, e As MouseWheelEventArgs)
         If e.Delta = 0 Then Return
         ' WPF 的 e.Delta 正负与「偏移增量」相反：滚轮向上(正) = 看更早的日志 = 偏移减小
-        If ScrollLogWithWheel(-e.Delta) Then
+        If ScrollLogWithWheel(-e.Delta, Animated:=False) Then
             ' 日志区自己处理掉了，别再让外层页面跟着滚
             e.Handled = True
         End If
@@ -660,7 +558,7 @@ Public Class PageStatus
     ''' <summary>内容变化后按需把视图同步到底部（延后到布局完成再执行）。</summary>
     Private Sub AppendLog(msg As String, Optional writeToFile As Boolean = True)
         LabLog.Text &= msg & vbLf
-        If writeToFile Then RunInNewThread(Sub() DailyWrite(msg & vbCrLf), "LogWriter", ThreadPriority.Lowest)
+        If writeToFile Then DailyWrite(msg & vbCrLf)
         LogLineCount += 1
         If LogLineCount > 500 Then
             Dim Lines = LabLog.Text.Split(vbLf)

@@ -24,7 +24,7 @@
     <DebugType>full</DebugType>
     <DefineDebug>true</DefineDebug>
     <DefineTrace>true</DefineTrace>
-    <OutputPath>bin\</OutputPath>
+    <OutputPath>bin\$(Configuration)\</OutputPath>
     <DocumentationFile>Ruijie ePorta Tool.xml</DocumentationFile>
     <NoWarn>41999,42016,42017,42018,42019,42020,42021,42022,42032,42036,42314</NoWarn>
     <Prefer32Bit>false</Prefer32Bit>
@@ -35,7 +35,7 @@
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
     <Optimize>true</Optimize>
-    <OutputPath>bin\</OutputPath>
+    <OutputPath>bin\$(Configuration)\</OutputPath>
     <DocumentationFile>Ruijie ePorta Tool.xml</DocumentationFile>
     <NoWarn>41999,42016,42017,42018,42019,42020,42021,42022,42032,42036,42314</NoWarn>
     <Prefer32Bit>false</Prefer32Bit>
@@ -153,6 +153,7 @@
     <Compile Include="Modules\ModNetwork.vb" />
     <Compile Include="Modules\ModPortalDiscover.vb" />
     <Compile Include="Modules\ModPreflight.vb" />
+    <Compile Include="Modules\CampusTransport.vb" />
     <Compile Include="Modules\ModMonitor.vb" />
     <Compile Include="Modules\ModReconnect.vb" />
     <Compile Include="Modules\Tests\ModAuthenticationTests.vb" />
@@ -170,6 +171,7 @@
     <Compile Include="Modules\Tests\ModRuntimeAuthenticationTests.vb" />
     <Compile Include="Modules\Tests\ModTestFixtures.vb" />
     <Compile Include="Modules\Tests\ModTestFramework.vb" />
+    <Compile Include="Modules\Tests\ModRegressionTests.vb" />
     <Compile Include="Modules\Tests\ModTestSuite.vb" />
     <Compile Include="Modules\ModHost.vb" />
     <Compile Include="Modules\ModSingleInstance.vb" />

@@ -2,94 +2,34 @@
 
 ## 构建项目
 
-请参考 [README - 构建方法](README.md#构建方法)。
+请参考 [README - 构建方法](README.md#从源码构建)。
 
 ## 运行测试
 
-提交前请确保离线测试全部通过：
+在仓库根目录打开 PowerShell，先生成 Release。WPF 程序需要显式等待进程并读取退出码。
 
 ```powershell
-.\Ruijie-WPF\bin\Ruijie ePorta Tool.exe --test
+$exe = (Resolve-Path '.\Ruijie-WPF\bin\Release\Ruijie ePorta Tool.exe').Path
+$log = Join-Path (Split-Path $exe) 'test-result.txt'
+$process = Start-Process -FilePath $exe -ArgumentList '--test' -Wait -PassThru -RedirectStandardOutput $log
+Get-Content $log
+if ($process.ExitCode -ne 0) { throw "离线测试失败 ($($process.ExitCode))" }
 ```
 
-输出结尾应显示 `0 失败`，退出码为 `0`。
+- `--test` 运行离线测试。测试在 `Ruijie-WPF\Modules\Tests\`。用 `RunTest` 注册用例，新模块在 `ModTestSuite.RunAllTests` 登记。网络、时钟和配置使用模拟对象或隔离文件。
+- `--ui-test` 需要交互式 Windows 桌面。将上面命令中的 `--test` 换成 `--ui-test`，检查页面切换、控件数量、监控订阅、隐藏与恢复、日志滚轮。退出码 0 表示通过。
+- `--exit-test=4` 走托盘退出路径。分别单独运行、搭配 `--exit-hide`、搭配 `--background`，核实对应 EXE 路径的进程先出现并在退出后归零。自检不启动生产监控，慢请求下的取消另由离线测试覆盖。
 
-测试代码位于 `Ruijie-WPF\Modules\Tests\`：
+## 现场诊断和验收
 
-- 测试框架（`RunTest`、断言、分节统计）在 `ModTestFramework.vb`
-- 跨模块共用的夹具在 `ModTestFixtures.vb`
-- 各模块的用例按被测模块分文件，例如 `ModCryptoTests.vb`
+- `--diagnose` 和 `--preflight` 为只读网络检查，依赖本机配置和校园网络。预检默认也跑离线测试，附加 `--preflight-quick` 可跳过。预检就绪表示具备验收条件。成功发现登录页时仍需登录。分享输出前请移除个人信息和本机地址。
+- **`--accept` 和 `--e2e` 会真实登出、登录并可能断网。** 仅在允许中断的校园网环境中运行，先从托盘退出正常实例。可附加 `--bind=本机IPv4` 指定出口。遇到验证码或账号拒绝时需要人工处理，恢复可能失败。
+- `--accept-no-reconnect` 作为 `--accept` 的附加选项仅跳过最后一次断线重连，前面的登录和登出仍会执行。验收包含外网检查，应使用有外网权限的账号。退出码 0 为通过，1 为失败，2 为未就绪，3 为需验证码。旧 `--e2e` 把验证码映射为 1。
+- 以上主命令每次只能选择一个。CI 运行离线测试及本地回环测试，不连接校园网。
 
-新增用例时，在对应文件里写 `Test_` 开头的方法，并在该文件的 `RegisterAll()` 中登记：
+## HTTP 回环测试
 
-```vb
-RunTest("用例名称", AddressOf Test_YourCase)
-```
-
-如果新增了一个测试模块，还需要在 `ModTestSuite.RunAllTests()` 中加一行
-`ModTestFramework.Section(...)`。
-
-## GUI 回归测试（`--ui-test`）
-
-页面切换与窗口生命周期**无法靠离线测试覆盖**（它们需要真实的 WPF 窗口），
-而这类问题的异常往往没有行号 —— 例如 `InvalidCastException: 指定的转换无效`
-的堆栈只到方法名。因此提供一个开发期 GUI 自检入口：
-
-```powershell
-.\Ruijie-WPF\bin\Ruijie ePorta Tool.exe --ui-test
-```
-
-它会自动完成并逐项打印结果：
-
-```text
-状态/配置 连续切换 10 轮（共 20 次）   每轮检查两个 Frame 的 Visibility 与 Children 数
-窗口生命周期 ×5                       点 X -> 隐藏；点托盘 -> 复用同一实例重新显示
-```
-
-退出码 `0` 表示全部通过，`1` 表示存在失败；失败时会打印**完整**异常类型、
-消息与堆栈（无行号时，配合逐语句诊断定位）。
-
-新增或修改 GUI 生命周期、页面切换、`ModHost`、`FormMain` 相关代码后，
-请至少跑一次 `--ui-test` 再提交。
-
-### 未处理异常会写入日志
-
-`App_DispatcherUnhandledException` 会把异常的
-`Type / Message / Source / TargetSite / InnerException / StackTrace`
-完整写入 `bin\logs\<日期>.txt` 后再弹窗。
-排查「弹窗只显示一句中文、无处可查」的问题时，先去看当日日志。
-
-## 退出生命周期测试（`--exit-test`）
-
-「托盘退出后进程是否真的结束」只能通过点击托盘菜单触发，脚本无法完成；
-而进程残留只有退出之后才观察得到。因此提供：
-
-```powershell
-# 走与托盘「退出」完全相同的 ModHost.ExitApp() 路径，N 秒后自动退出（默认 5）
-.\Ruijie-WPF\bin\Ruijie ePorta Tool.exe --exit-test=4
-
-# 配合 --background / --exit-hide 覆盖三种退出场景
-.\Ruijie-WPF\bin\Ruijie ePorta Tool.exe --background --exit-test=4
-.\Ruijie-WPF\bin\Ruijie ePorta Tool.exe --exit-test=4 --exit-hide
-```
-
-判定方式是**轮询进程数是否归零**：
-
-```powershell
-$exe = '.\Ruijie-WPF\bin\Ruijie ePorta Tool.exe'
-Start-Process $exe -ArgumentList '--background','--exit-test=4' -WorkingDirectory (Split-Path $exe)
-Start-Sleep 3; (Get-Process 'Ruijie ePorta Tool').Count            # 期望 1
-Start-Sleep 6; (Get-Process 'Ruijie ePorta Tool' -EA 0).Count      # 期望 0
-```
-
-> **不要**用 `Start-Process -PassThru` + `WaitForExit` 判定，实测会产生假失败；
-> 也**不要**用 `cmd /c` 包装启动。以「进程数归零」为唯一判据。
-
-退出各阶段会写入当日日志（`bin\logs\`，见 `TraceLifecycle`），可直接核对停在哪一步：
-
-```text
-[Exit] 开始退出 / 动画线程已请求停止 / 主窗口已关闭 / 网络监控已停止 / 托盘已释放 / 调用 Application.Shutdown
-```
+在 Windows x64 上生成项目后执行 `.\tests\Test-Loopback.ps1 -Configuration Release`。脚本用 .NET Framework 自带的编译器生成隔离的测试进程，临时监听 `127.0.0.1` 的系统分配端口。它检查实际 POST 的请求头、表单编码及 302 处理，只使用合成数据。
 
 ### 线程必须是后台线程
 

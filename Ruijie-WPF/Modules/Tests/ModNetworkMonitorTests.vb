@@ -24,9 +24,9 @@ Public Module ModNetworkMonitorTests
     End Sub
 
     Private Sub CallRaiseSchoolStatus(monitor As NetworkMonitor, serverUrl As String)
-        Dim method = GetType(NetworkMonitor).GetMethod("RaiseSchoolStatus",
-            BindingFlags.Instance Or BindingFlags.NonPublic)
-        method.Invoke(monitor, New Object() {serverUrl})
+        Dim Method = GetType(NetworkMonitor).GetMethod("Publish", BindingFlags.Instance Or BindingFlags.NonPublic)
+        Method.Invoke(monitor, New Object() {New CampusObservation With {
+            .Session = monitor.IsCurrentlyConnected, .Portal = True}, "测试"})
     End Sub
 
     Private Sub SetWasConnected(monitor As NetworkMonitor, connected As Boolean)

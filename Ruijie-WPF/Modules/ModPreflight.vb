@@ -38,38 +38,35 @@ Public Module ModPreflight
         Item("WorkingTree", DescribeWorkingTree())
 
         ' ---------------- Network ----------------
-        Dim CampusIp As String = DetectCampusAddress()
-        Dim Effective As String = If(String.IsNullOrEmpty(BindAddress), CampusIp, BindAddress)
+        Dim Observation = New CampusTransport(BindAddress).Probe()
+        Dim Effective = Observation.Address
+        If Effective = "" Then Problems.Add("没有可用的校园网出口")
 
         Console.WriteLine()
         Console.WriteLine("Network:")
         Item("Campus NIC", DescribeNicFor(Effective))
         Item("Campus IP", If(String.IsNullOrEmpty(Effective), "(未识别)", Effective))
         Item("BindAddress", If(String.IsNullOrEmpty(Effective),
-                               "(为空 → 走默认路由，VPN/TUN 会抢走请求)",
+                               "(无可用出口)",
                                Effective & " —— 验收建议带上 --bind=" & Effective))
 
-        Dim PortalOk As Boolean = False
-        Try
-            PortalOk = ModNetwork.TcpProbe(ModConfig.SchoolServer, 3)
-        Catch
-        End Try
+        Dim PortalOk = Observation.Portal
         Item("Portal", ModConfig.SchoolServer & " -> " & If(PortalOk, "Reachable", "UNREACHABLE"))
         If Not PortalOk Then Problems.Add("门户 TCP 不可达")
 
-        Dim Internet As Boolean = False
-        Try
-            Internet = ModNetwork.TestInternet(Timeout:=4)
-        Catch
-        End Try
-        Item("Internet", If(Internet, "connected", "unauthenticated"))
+        Item("Campus session", Observation.Description)
+        Dim Internet = Observation.Internet
+        Item("Internet", If(Internet, "connected", "not confirmed"))
 
         ' 探测走的是外网站点，未认证时被门户劫持成 302 才算正常
         Try
+            If Effective = "" Then Throw New InvalidOperationException("没有可用的网络接口")
             Dim Probe = ModPortalDiscover.DiscoverRedirect(ModPortalDiscover.DefaultProbeUrl, 6, Effective)
+            If Not Probe.IsSuccess Then Problems.Add("门户探测异常：" & Probe.Status.ToString())
+            If Not Observation.Session AndAlso Not Observation.NeedsLogin Then Problems.Add("未确认校园网会话或登录页")
             Item("Probe", Probe.Status.ToString())
             Item("Probe means", If(Probe.Status = ModPortalDiscover.PortalDiscoveryStatus.AlreadyOnline,
-                                   "当前已联网，验收将先登出再重跑全链路",
+                                   "外网已放行，是否先登出取决于校园会话",
                                    If(Probe.Status = ModPortalDiscover.PortalDiscoveryStatus.NeedAuthentication,
                                       "当前未认证，验收将直接进入真实登录",
                                       "探测异常：" & Probe.Message)))
@@ -83,7 +80,8 @@ Public Module ModPreflight
         Console.WriteLine("Config:")
         Dim Cfg As AppConfig = Nothing
         Try
-            Cfg = ModConfig.LoadAppConfig()
+            Cfg = ModConfig.LoadAppConfigFrom(GetConfigPath(), ReadOnlyMode:=True)
+            If Cfg.StorageError <> "" Then Problems.Add(Cfg.StorageError)
         Catch ex As Exception
             Item("Load", "FAIL —— " & ex.Message)
             Problems.Add("配置读取失败")
@@ -168,7 +166,7 @@ Public Module ModPreflight
             Item("Result", "READY")
             If String.IsNullOrEmpty(BindAddress) AndAlso Not String.IsNullOrEmpty(Effective) Then
                 Item("Suggested", "--accept --bind=" & Effective &
-                                  "（本机默认路由被 VPN/TUN 接管，不绑定会在未认证时探测失败）")
+                                   "（使用本次检测的网络接口）")
             Else
                 Item("Suggested", "--accept" & If(String.IsNullOrEmpty(Effective), "", " --bind=" & Effective))
             End If
@@ -277,30 +275,6 @@ Public Module ModPreflight
         Catch ex As Exception
             Return "(未知：" & ex.Message & ")"
         End Try
-    End Function
-
-    ''' <summary>
-    ''' 猜校园网地址：排除 APIPA(169.254)、Clash 的 198.18/15、Radmin 的 26/8。
-    ''' 猜错也不致命 —— 验收时用 --bind 显式指定即可。
-    ''' </summary>
-    Private Function DetectCampusAddress() As String
-        Try
-            For Each Nic In Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
-                If Nic.OperationalStatus <> Net.NetworkInformation.OperationalStatus.Up Then Continue For
-                If Nic.NetworkInterfaceType = Net.NetworkInformation.NetworkInterfaceType.Loopback Then Continue For
-
-                For Each Addr In Nic.GetIPProperties().UnicastAddresses
-                    If Addr.Address.AddressFamily <> Net.Sockets.AddressFamily.InterNetwork Then Continue For
-                    Dim Ip As String = Addr.Address.ToString()
-                    If Ip.StartsWith("169.254.") Then Continue For
-                    If Ip.StartsWith("198.18.") OrElse Ip.StartsWith("198.19.") Then Continue For
-                    If Ip.StartsWith("26.") Then Continue For
-                    Return Ip
-                Next
-            Next
-        Catch
-        End Try
-        Return ""
     End Function
 
     Private Function DescribeNicFor(Ip As String) As String

@@ -13,15 +13,17 @@
                     <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
                         <Ellipse x:Name="ShapeStatusDot" Width="10" Height="10" Fill="{StaticResource ColorBrushGray4}"
                                  VerticalAlignment="Center" Margin="0,0,8,0" />
-                        <TextBlock x:Name="LabStatus" Text="未连接" VerticalAlignment="Center" />
+                        <TextBlock x:Name="LabStatus" Text="检测中…" VerticalAlignment="Center" />
                     </StackPanel>
                     <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
-                        <TextBlock Text="校园网状态：" Foreground="{StaticResource ColorBrushGray2}" />
+                        <TextBlock Text="校园门户：" Foreground="{StaticResource ColorBrushGray2}" />
                         <TextBlock x:Name="LabSchoolStatus" Text="未知" />
+                        <TextBlock Text="外网：" Margin="16,0,0,0" Foreground="{StaticResource ColorBrushGray2}" />
+                        <TextBlock x:Name="LabInternet" Text="未知" />
                     </StackPanel>
                     <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="重试间隔：" Foreground="{StaticResource ColorBrushGray2}" />
-                        <TextBlock x:Name="LabInterval" Text="60 秒" />
+                        <TextBlock Text="检测间隔：" Foreground="{StaticResource ColorBrushGray2}" />
+                        <TextBlock x:Name="LabInterval" Text="5 秒" />
                     </StackPanel>
                 </StackPanel>
             </local:MyCard>
@@ -40,8 +42,8 @@
                     <local:MyCheckBox x:Name="ChkAutoStart" Text="开机自启" Margin="0,0,0,8" />
                     <local:MyCheckBox x:Name="ChkAutoReconnect" Text="断线自动重连" Margin="0,0,0,8" />
                     <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="重试间隔（1-99 秒）：" VerticalAlignment="Center" Margin="0,0,8,0" />
-                        <TextBox x:Name="TxtInterval" Width="60" Text="60" />
+                        <TextBlock Text="检测间隔（1-99 秒）：" VerticalAlignment="Center" Margin="0,0,8,0" />
+                        <TextBox x:Name="TxtInterval" Width="60" Text="5" />
                         <local:MyButton x:Name="BtnApplyInterval" Text="应用" Padding="10,4" Margin="8,0,0,0" />
                     </StackPanel>
                 </StackPanel>
@@ -65,7 +67,7 @@
                             所以日志区自己处理掉滚轮时必须把事件标记为已处理，
                             否则外层会跟着一起滚（见 MyScrollViewer 的 e.Handled 判断）。
                         -->
-                        <local:MyScrollViewer x:Name="ScrollLog" MaxHeight="200" Padding="8"
+                        <local:MyScrollViewer x:Name="ScrollLog" PageHandlesWheel="True" MaxHeight="200" Padding="8"
                                               VerticalScrollBarVisibility="Auto"
                                               Focusable="True" FocusVisualStyle="{x:Null}"
                                               ScrollChanged="ScrollLog_ScrollChanged"

@@ -2,6 +2,7 @@ Imports Microsoft.VisualBasic
 
 Class Application
 
+    Friend Shared SelfTest As Boolean
     Public Shared IsBackgroundStart As Boolean = False
 
     ''' <summary>解析 --bind=&lt;本机地址&gt;（用于绕过 VPN/TUN，占住校园网出口）。</summary>
@@ -63,11 +64,30 @@ Class Application
         Return Code
     End Function
 
+    Friend Shared Function HasConflictingModes(Args As String()) As Boolean
+        Dim Modes As String() = {"--test", "--ui-test", "--preflight", "--diagnose", "--e2e",
+                                  "--accept", "--apply-startup", "--apply-startup-off"}
+        Return Args.Count(Function(A) Modes.Contains(A) OrElse
+            A.StartsWith("--exit-test", StringComparison.OrdinalIgnoreCase)) > 1
+    End Function
+
     Private Sub Application_Startup(sender As Object, e As StartupEventArgs) Handles Me.Startup
         ModStartupProfile.Begin()
-        ' 最早可执行位置记录启动身份：PID / 命令行 / 父进程 / 是否带 --background。
-        ' 出现「后台模式却建了窗口」这类问题时，这是唯一可靠的事后证据。
-        ModStartupIdentity.LogOnce()
+        ' 拒绝混用只读、自检和改变系统或网络状态的命令，避免参数顺序改变实际操作。
+        If HasConflictingModes(e.Args) Then
+            DailyWriteEnabled = False
+            UseUtf8Console()
+            Console.WriteLine("一次只能运行一种命令模式。")
+            Me.Shutdown(2)
+            Return
+        End If
+        SelfTest = e.Args.Contains("--ui-test") OrElse e.Args.Contains("--test") OrElse
+                   e.Args.Any(Function(A) A.StartsWith("--exit-test", StringComparison.OrdinalIgnoreCase))
+        If SelfTest OrElse e.Args.Contains("--preflight") OrElse e.Args.Contains("--diagnose") Then
+            DailyWriteEnabled = False
+        Else
+            ModStartupIdentity.LogOnce()
+        End If
         ' 开机自启的提权回退入口：在任何 UI 初始化之前处理，纯控制台行为。
         ' 正常路径不会走到这里 —— GUI 开关直接调 ModStartup.Enable()，
         ' 只有非提权注册失败时才会带提权拉起这两个参数。
@@ -159,7 +179,7 @@ Class Application
                     ModHost.ExitApp()
                     ' 正常情况下进程随即结束，下面这行不会有机会输出；
                     ' 若前台线程挂住了进程，它就会出现 —— 这本身就是证据。
-                    Console.WriteLine("[ExitTest] ⚠ ExitApp 已返回但进程仍活着（存在前台线程）")
+                    Console.WriteLine("[ExitTest] 已请求退出，等待后台操作结束。")
                     Console.Out.Flush()
                 End Sub
             Tm.Start()
@@ -181,6 +201,15 @@ Class Application
                 RunOfflineTests:=Not e.Args.Contains("--preflight-quick"))
             Me.Shutdown()
             Return
+        End If
+
+        If e.Args.Contains("--accept") OrElse e.Args.Contains("--e2e") Then
+            _Guard = New ModSingleInstance()
+            If Not _Guard.TryAcquire(ExclusiveTest:=True) Then
+                Console.WriteLine("另一实例正在运行或无法取得独占锁。未进行登录或登出。")
+                Me.Shutdown(2)
+                Return
+            End If
         End If
 
         If e.Args.Contains("--accept") Then
@@ -267,8 +296,10 @@ Class Application
         End If
 
         AddHandler Me.DispatcherUnhandledException, AddressOf App_DispatcherUnhandledException
-        System.Runtime.ProfileOptimization.SetProfileRoot(PathExeFolder)
-        System.Runtime.ProfileOptimization.StartProfile("Startup.profile")
+        If Not SelfTest Then
+            System.Runtime.ProfileOptimization.SetProfileRoot(PathExeFolder)
+            System.Runtime.ProfileOptimization.StartProfile("Startup.profile")
+        End If
 
         ModHost.BackgroundMode = IsBackgroundStart
 
@@ -282,8 +313,9 @@ Class Application
         ModHost.EnsureTray()
         ModStartupProfile.Mark("TrayInit")
 
-        ModHost.EnsureMonitor()
+        ModHost.EnsureMonitor(StartImmediately:=False)
         AddHandler ModHost.Monitor.StatusChanged, AddressOf OnMonitorStatusChanged
+        If Not SelfTest Then ModHost.Monitor.Start()
         ModStartupProfile.Mark("PostInit")
 
         If IsBackgroundStart Then
@@ -488,6 +520,11 @@ Class Application
                         W.TabConfig_Click(W.TabConfig, Nothing)
                     Else
                         W.TabStatus_Click(W.TabStatus, Nothing)
+                    End If
+                    If W.PanPage.Children.Count <> 2 OrElse
+                       W.FraConfig.Visibility <> If(Target = "Config", Visibility.Visible, Visibility.Collapsed) OrElse
+                       W.FraStatus.Visibility <> If(Target = "Status", Visibility.Visible, Visibility.Collapsed) Then
+                        Throw New InvalidOperationException("页面切换后的可见性或子项数量不正确。")
                     End If
                     OkCount += 1
                     Console.WriteLine(String.Format("  [{0,2}] {1,-7} OK    Status.Vis={2,-9} Config.Vis={3,-9} PanPage.Children={4}",

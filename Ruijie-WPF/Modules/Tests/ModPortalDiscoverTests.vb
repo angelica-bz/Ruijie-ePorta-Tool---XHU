@@ -185,8 +185,8 @@ Public Module ModPortalDiscoverTests
         AssertEqual(ModPortalDiscover.PortalDiscoveryStatus.MissingParameters,
                     BuildRedirectResult(302, "http://202.115.144.51/eportal/index.jsp").Status,
                     "指向门户页但缺认证参数应单独区分")
-        AssertEqual(ModPortalDiscover.PortalDiscoveryStatus.AlreadyOnline,
-                    BuildRedirectResult(200, "").Status, "2xx 应判定为已联网")
+        AssertEqual(ModPortalDiscover.PortalDiscoveryStatus.NoRedirect,
+                    BuildRedirectResult(200, "").Status, "普通网页不能确认在线")
         AssertEqual(ModPortalDiscover.PortalDiscoveryStatus.NoRedirect,
                     BuildRedirectResult(500, "").Status, "5xx 应判定为未检测到门户重定向")
     End Sub

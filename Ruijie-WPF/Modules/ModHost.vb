@@ -132,15 +132,20 @@ Public Module ModHost
 
     ''' <summary>确保配置已加载（托盘与监控都依赖它）。</summary>
     Public Sub EnsureConfig()
-        If SharedCfg Is Nothing Then InitSharedConfig()
+        If SharedCfg IsNot Nothing Then Return
+        If Application.SelfTest Then
+            SharedCfg = GetDefaultConfig()
+        Else
+            InitSharedConfig()
+        End If
     End Sub
 
     ''' <summary>创建并启动 NetworkMonitor（幂等 —— 打开 GUI 后不会重复创建）。</summary>
-    Public Sub EnsureMonitor()
+    Public Sub EnsureMonitor(Optional StartImmediately As Boolean = True)
         If Monitor IsNot Nothing Then Return
         EnsureConfig()
         Monitor = New NetworkMonitor(SharedCfg)
-        Monitor.Start()
+        If StartImmediately AndAlso Not Application.SelfTest Then Monitor.Start()
     End Sub
 
     Public Sub StopMonitor()
@@ -371,7 +376,7 @@ Public Module ModHost
     ''' 内存从约 30 MB 降到约 20 MB，但 Task Manager 里进程还在。
     ''' 现已双管齐下：RunInNewThread 统一用后台线程 + 动画线程有明确停止路径。
     ''' </summary>
-    Public Sub ExitApp()
+    Public Async Sub ExitApp()
         If _IsShuttingDown Then Return
         _IsShuttingDown = True
         TraceLifecycle("[Exit] 开始退出")
@@ -399,8 +404,12 @@ Public Module ModHost
         End Try
 
         ' 3) 网络监控：Stop 内部会等待监控线程真正退出
-        StopMonitor()
-        TraceLifecycle("[Exit] 网络监控已停止")
+        Dim Worker = Monitor
+        If Worker IsNot Nothing Then
+            Dim Finished = Await System.Threading.Tasks.Task.Run(Function() Worker.Stop())
+            Monitor = Nothing
+            TraceLifecycle(If(Finished, "[Exit] 网络监控已停止", "[Exit] 网络监控停止超时"))
+        End If
 
         ' 4) 托盘：先隐藏再释放
         If TrayIcon IsNot Nothing Then

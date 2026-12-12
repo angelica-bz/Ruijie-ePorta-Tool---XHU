@@ -11,13 +11,12 @@ Imports Microsoft.VisualBasic
 '''      不是两套各自演化的模拟逻辑。
 '''
 ''' 语义约定：
-'''   · 首次自动重连仍在发现中断时**立即**执行（保留原行为）；
+'''   · 在线转离线时先复核一次，确认需要认证后再重连；
 '''   · 失败后由 <see cref="ReconnectRetryState"/> 登记**一个**待执行重试，
 '''     由监控循环在到期的那一拍执行，因此不需要额外定时器/线程；
 '''   · 门户「用户上线不超过10s，不允许抢占」是服务端保护窗口：
 '''     首次重试不早于 12 秒，之后按 15/30/60/120 秒退避，上限 120 秒；
-'''   · 配置项 reconnect_interval 的真实语义是**监控轮询间隔**（同时也是
-'''     网络探测的超时上限），不是重试间隔。暂时性失败首次重试沿用它，
+'''   · 配置项 reconnect_interval 的真实语义是监控轮询间隔及自动重试下限。暂时性失败首次重试沿用它，
 '''     连续失败后改用退避，避免 1 秒级配置把认证请求打得太密。
 ''' </summary>
 Public Module ModReconnectPolicy
@@ -37,7 +36,7 @@ Public Module ModReconnectPolicy
     ''' </summary>
     Public Function IsPreemptionMessage(Message As String) As Boolean
         If String.IsNullOrEmpty(Message) Then Return False
-        If Message.Contains("抢占") Then Return True
+        If Message.Contains("不允许抢占") OrElse Message.Contains("禁止抢占") Then Return True
         Return Message.Contains("上线") AndAlso
                (Message.Contains("10s") OrElse Message.Contains("10秒") OrElse Message.Contains("10 秒"))
     End Function
@@ -58,6 +57,10 @@ Public Module ModReconnectPolicy
         If Result Is Nothing Then Return ReconnectRetryKind.Retry
 
         ' ---- 门户明确返回的业务失败优先看：抢占保护是最典型的可重试场景 ----
+        If Result.LoginResult IsNot Nothing AndAlso
+           (Not String.IsNullOrEmpty(Result.LoginResult.ValidCodeUrl) OrElse IsCredentialRejection(Result)) Then
+            Return ReconnectRetryKind.NoRetry
+        End If
         If Result.LoginResult IsNot Nothing AndAlso IsPreemptionMessage(Result.LoginResult.Message) Then
             Return ReconnectRetryKind.RetryAfterPreemption
         End If
@@ -68,12 +71,10 @@ Public Module ModReconnectPolicy
                  AuthFailure.MissingPassword,
                  AuthFailure.InvalidOperator,
                  AuthFailure.ValidCodeRequired,
-                 AuthFailure.PasswordEncryptFailed
+                 AuthFailure.ServiceNotAvailable, AuthFailure.MissingPublicKey,
+                 AuthFailure.InvalidPublicKey, AuthFailure.PasswordEncryptFailed
                 Return ReconnectRetryKind.NoRetry
         End Select
-
-        ' 门户明确拒绝账号（密码错误 / 账号不存在等）：自动重试无法恢复
-        If IsCredentialRejection(Result) Then Return ReconnectRetryKind.NoRetry
 
         ' 其余（网络探测失败/超时、门户暂时不可达、门户响应异常、未知异常）继续重试
         Return ReconnectRetryKind.Retry
@@ -84,7 +85,8 @@ Public Module ModReconnectPolicy
         If Result Is Nothing OrElse Result.LoginResult Is Nothing Then Return False
         Dim Msg As String = If(Result.LoginResult.Message, "")
         If Msg.Length = 0 Then Return False
-        For Each Keyword In {"密码错误", "密码不正确", "用户名不能为空", "用户不存在", "账号不存在", "学号不存在"}
+        For Each Keyword In {"验证码", "口令有误", "口令错误", "密码有误", "密码错误", "密码不正确",
+                             "用户名不能为空", "用户不存在", "账号不存在", "学号不存在", "账号被锁", "账户锁定"}
             If Msg.Contains(Keyword) Then Return True
         Next
         Return False
@@ -112,11 +114,7 @@ Public Module ModReconnectPolicy
         ' 连续失败：统一走退避阶梯，避免固定短间隔反复打门户
         Dim Index As Integer = Math.Min(Failures - 2, BackoffSteps.Length - 1)
         Dim Backoff As Integer = BackoffSteps(Index)
-        If Kind = ReconnectRetryKind.RetryAfterPreemption Then
-            Backoff = Math.Max(Backoff, PreemptionMinDelaySeconds)
-        Else
-            Backoff = Math.Max(Backoff, Cfg)
-        End If
+        Backoff = Math.Max(Backoff, Cfg)
         Return Math.Min(MaxRetryDelaySeconds, Backoff)
     End Function
 

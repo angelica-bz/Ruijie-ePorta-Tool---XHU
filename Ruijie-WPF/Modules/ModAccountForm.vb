@@ -75,7 +75,7 @@ Public Module ModAccountForm
         Dim Result As New AccountForm()
         If Config Is Nothing OrElse Config.User Is Nothing Then
             ' 未知运营商时下拉框给一个有效项，避免控件处于未选中状态（§十四）
-            Result.[Operator] = PortalOperator.Office
+            Result.[Operator] = PortalOperator.Unknown
             Return Result
         End If
 
@@ -83,11 +83,7 @@ Public Module ModAccountForm
         Result.NewPassword = ""
         Result.ClearStoredPassword = False
 
-        ' 无法识别的旧 service：下拉框先落到门户的默认服务（办公网），
-        ' 同时由 UnknownServiceHint 明确提示用户重新选择，不做静默归类。
-        Result.[Operator] = If(Config.User.[Operator] = PortalOperator.Unknown,
-                               PortalOperator.Office,
-                               Config.User.[Operator])
+        Result.[Operator] = Config.User.[Operator]
         Return Result
     End Function
 
@@ -117,9 +113,9 @@ Public Module ModAccountForm
         Result.CanClearPassword = (Result.PasswordState <> PasswordUiState.NotSaved)
 
         ' ---- 迁移提示：只在「密码待重新输入」且确实存在 v3 备份时出现 ----
-        If Config.PasswordNeedsReentry AndAlso ModConfig.LegacyBackupExists(EffectivePath) Then
+        If Config.StorageError = "" AndAlso Config.PasswordNeedsReentry AndAlso ModConfig.LegacyBackupExists(EffectivePath) Then
             Result.MigrationHint = "检测到旧版本配置。" & vbCrLf &
-                                   "账号信息已经迁移成功。" & vbCrLf &
+                                   "当前未保存可用的密码。" & vbCrLf &
                                    "旧版本密码无法恢复，请重新输入校园网密码。"
         End If
 
@@ -149,19 +145,15 @@ Public Module ModAccountForm
     Public Function Validate(Form As AccountForm, State As FormState) As String
         If Form Is Nothing Then Return "表单为空。"
 
-        If If(Form.UserId, "").Trim().Length = 0 Then Return "请输入学号"
+        Dim Id = If(Form.UserId, "").Trim()
+        If Id.Length = 0 Then Return "请输入学号"
+        If Id.Contains("@") OrElse Id.Any(Function(C) Char.IsControl(C)) Then Return "请输入纯学号，不含拨号后缀。"
         If Form.[Operator] = PortalOperator.Unknown Then Return "请选择网络类型"
 
         ' 保存后是否会有可用密码
-        Dim WillHavePassword As Boolean
-        If Form.ClearStoredPassword Then
-            WillHavePassword = Not String.IsNullOrEmpty(Form.NewPassword)
-        ElseIf Not String.IsNullOrEmpty(Form.NewPassword) Then
-            WillHavePassword = True
-        Else
-            WillHavePassword = (State IsNot Nothing AndAlso State.PasswordState = PasswordUiState.Saved)
-        End If
-        If Not WillHavePassword Then Return "请输入密码"
+        If Form.ClearStoredPassword AndAlso State IsNot Nothing AndAlso State.CanClearPassword Then Return ""
+        If String.IsNullOrEmpty(Form.NewPassword) AndAlso
+            (State Is Nothing OrElse State.PasswordState <> PasswordUiState.Saved) Then Return "请输入密码"
 
         Return ""
     End Function
@@ -179,6 +171,10 @@ Public Module ModAccountForm
 
         Dim EffectivePath As String = If(String.IsNullOrEmpty(ConfigPath), ModConfig.GetConfigPath(), ConfigPath)
         Dim Current As AppConfig = ModConfig.LoadAppConfigFrom(EffectivePath)
+        If Current.StorageError.Length > 0 Then
+            Result.ValidationError = Current.StorageError
+            Return Result
+        End If
         Dim State As FormState = DescribeState(Current, EffectivePath)
 
         Dim Problem As String = Validate(Form, State)
@@ -205,10 +201,19 @@ Public Module ModAccountForm
             ' 落盘时会原样复用磁盘上的密文，语义与密文都不变。
         End If
 
-        ModConfig.SaveAppConfigTo(EffectivePath, Current)
+        Try
+            ModConfig.SaveAppConfigTo(EffectivePath, Current)
+        Catch ex As Exception
+            Result.ValidationError = "无法保存配置，请检查文件权限、占用情况和磁盘空间。"
+            Return Result
+        End Try
 
-        ' ---- 回读验证 ----
-        Dim Verify As AppConfig = ModConfig.LoadAppConfigFrom(EffectivePath)
+        Dim Verify = ModConfig.LoadAppConfigFrom(EffectivePath, ReadOnlyMode:=True)
+        If Verify.StorageError.Length > 0 OrElse Verify.User.UserId <> Current.User.UserId OrElse
+           Verify.User.Password <> Current.User.Password OrElse Verify.User.[Operator] <> Current.User.[Operator] Then
+            Result.ValidationError = "保存后无法确认配置内容，请重新打开配置页检查。"
+            Return Result
+        End If
         Result.Success = True
         Result.Config = Verify
         Result.Message = DescribeSaveResult(Verify)

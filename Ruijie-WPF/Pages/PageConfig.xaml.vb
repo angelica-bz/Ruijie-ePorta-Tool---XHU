@@ -51,13 +51,14 @@ Public Class PageConfig
 
     ''' <summary>从磁盘重新加载配置并刷新整个页面。密码框永远不回填明文。</summary>
     Private Sub ReloadFromConfig()
+        BtnTogglePassword.Text = "显示"
         Try
-            Cfg = ModConfig.LoadAppConfig()
+            Cfg = If(Application.SelfTest, GetDefaultAppConfig(), ModConfig.LoadAppConfig())
         Catch
             Cfg = ModConfig.GetDefaultAppConfig()
         End Try
 
-        State = ModAccountForm.DescribeState(Cfg)
+        State = If(Application.SelfTest, New FormState(), ModAccountForm.DescribeState(Cfg))
         ClearRequested = False
         PasswordVisible = False
         TxtPassword.Visibility = Visibility.Visible
@@ -98,7 +99,7 @@ Public Class PageConfig
                 Return
             End If
         Next
-        If OperatorItems.Count > 0 Then CmbOperator.SelectedIndex = 0
+        CmbOperator.SelectedIndex = -1
     End Sub
 
     Private Function SelectedOperator() As PortalOperator
@@ -137,6 +138,11 @@ Public Class PageConfig
         End If
     End Sub
 
+    Friend Sub MaskPassword()
+        If PasswordVisible Then BtnTogglePassword_Click(Me, EventArgs.Empty)
+        TxtPasswordVisible.Clear()
+    End Sub
+
     Private Sub BtnClearPassword_Click(sender As Object, e As EventArgs) Handles BtnClearPassword.Click
         If MessageBox.Show("将清除已保存的密码。" & vbCrLf & "保存配置后，下次启动需要重新输入校园网密码。" & vbCrLf & vbCrLf & "确定继续？",
                            "清除已保存密码", MessageBoxButton.YesNo, MessageBoxImage.Question) <> MessageBoxResult.Yes Then
@@ -161,6 +167,10 @@ Public Class PageConfig
             .ClearStoredPassword = ClearRequested
         }
 
+        If Application.SelfTest Then Return
+        If Form.UserId.Trim() <> Cfg.User.UserId AndAlso State.PasswordState = PasswordUiState.Saved AndAlso
+           Not ClearRequested AndAlso Form.NewPassword = "" AndAlso
+           MessageBox.Show("学号已更改，是否沿用原账号的密码？", "确认密码", MessageBoxButton.YesNo) <> MessageBoxResult.Yes Then Return
         Dim Outcome As ModAccountForm.SaveOutcome = ModAccountForm.ApplyAndSave(Form)
 
         If Not Outcome.Success Then
@@ -170,6 +180,8 @@ Public Class PageConfig
 
         ' 重新加载，确保界面反映磁盘上的真实状态（密码框清空、状态灯更新）
         ReloadFromConfig()
+        ModHost.Monitor?.Configure(Outcome.Config.[Function].AutoReconnect,
+                                   Outcome.Config.[Function].ReconnectInterval, AccountChanged:=True)
         MessageBox.Show(Outcome.Message, "保存成功", MessageBoxButton.OK, MessageBoxImage.Information)
     End Sub
 

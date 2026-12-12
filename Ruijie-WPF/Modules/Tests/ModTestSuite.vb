@@ -27,7 +27,9 @@ Public Module ModTestSuite
         ModTestFramework.Section("验收仪表", AddressOf ModAuthTraceTests.RegisterAll)
         ModTestFramework.Section("出口地址解析", AddressOf ModBindAddressTests.RegisterAll)
 
+        ModTestFramework.Section("回归验证", AddressOf ModRegressionTests.RegisterAll)
         ModTestFramework.WriteStatistics()
+        ModTestFixtures.CleanTemporaryFiles()
     End Sub
 
     Public ReadOnly Property TotalTests As Integer

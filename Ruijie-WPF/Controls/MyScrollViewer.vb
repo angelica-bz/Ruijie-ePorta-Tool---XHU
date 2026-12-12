@@ -7,14 +7,18 @@ Public Class MyScrollViewer
 
     Public Property DeltaMult As Double = 1
 
+    Public Property PageHandlesWheel As Boolean
+    Private ReadOnly AnimationName As String = "Scroll-" & Guid.NewGuid().ToString("N")
     Private RealOffset As Double
     Private Sub MyScrollViewer_PreviewMouseWheel(sender As Object, e As MouseWheelEventArgs) Handles Me.PreviewMouseWheel
-        ' 已经被**内层**滚动容器处理掉的滚轮事件不要再处理一次。
-        ' PreviewMouseWheel 是隧道事件，会先从外向内一路经过所有祖先，
-        ' 而 VB 的 Handles 子句编译出来带 handledEventsToo:=true，
-        ' 因此内层标记 Handled 之后外层**照样**会被调用 —— 结果就是
-        ' 「鼠标在日志区里滚动时，日志滚了、整页也跟着滚」。
-        ' 判定放在最前面：内层既然已经消费，外层就什么都不该做。
+        ' 隧道事件先到外层。遇到可滚动的子容器，留给最内层处理。
+        Dim Node = TryCast(e.OriginalSource, DependencyObject)
+        While Node IsNot Nothing AndAlso Node IsNot Me
+            Dim Inner = TryCast(Node, ScrollViewer)
+            If Inner IsNot Nothing AndAlso Inner.ScrollableHeight > 0 Then Return
+            Node = If(TypeOf Node Is Visual, VisualTreeHelper.GetParent(Node), LogicalTreeHelper.GetParent(Node))
+        End While
+        If PageHandlesWheel Then Return
         If e.Handled Then Return
         If e.Delta = 0 OrElse ActualHeight = 0 OrElse ScrollableHeight = 0 Then Return
         Dim SourceType = e.Source.GetType
@@ -33,7 +37,7 @@ Public Class MyScrollViewer
             AaDouble(
             Sub(AnimDelta As Double)
                 ScrollToVerticalOffset(ClampOffset(RealOffset + AnimDelta))
-            End Sub, Delta * DeltaMult, 300,, New AniEaseOutFluent(6)))
+            End Sub, Delta * DeltaMult, 300,, New AniEaseOutFluent(6)), AnimationName)
     End Sub
 
     ''' <summary>
@@ -44,7 +48,7 @@ Public Class MyScrollViewer
     ''' 自己夹反而会拿过期的 ExtentHeight 算出错误目标。
     ''' </summary>
     Public Sub SnapVerticalOffsetTo(Offset As Double)
-        AniStopAll()
+        AniStop(AnimationName)
         ' 先把待办布局结算掉：偏移是相对当前 extent 夹取的，
         ' 布局还没跑时设置偏移会落在一个过期范围里（实测滚了等于没滚）。
         UpdateLayout()

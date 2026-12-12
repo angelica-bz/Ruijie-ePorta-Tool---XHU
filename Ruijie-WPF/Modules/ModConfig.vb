@@ -149,6 +149,7 @@ Public Module ModConfig
 
         ''' <summary>密码尚未保存或无法解密，需要用户重新输入。</summary>
         Public Property PasswordNeedsReentry As Boolean = False
+        Public Property StorageError As String = ""
         ''' <summary>迁移时无法识别的旧 service 原文（供 UI 提示用户重新选择）。</summary>
         Public Property UnknownServiceRaw As String = ""
         ''' <summary>迁移备份文件路径（若发生过迁移）。</summary>
@@ -169,6 +170,7 @@ Public Module ModConfig
         ''' </summary>
         Public ReadOnly Property NotReadyReason As String
             Get
+                If StorageError.Length > 0 Then Return StorageError
                 If User Is Nothing Then Return "配置为空，请重新填写。"
                 If String.IsNullOrEmpty(User.UserId) Then Return "还没有填写学号，请先在配置页填写。"
                 If [Function] Is Nothing Then Return "配置缺少功能设置段。"
@@ -233,7 +235,7 @@ Public Module ModConfig
             If Indent = 0 AndAlso Trimmed.EndsWith(":") Then
                 CurrentSection = Trimmed.TrimEnd(":"c)
                 CurrentDict = New Dictionary(Of String, Object)
-                Result(CurrentSection) = CurrentDict
+                Result.Add(CurrentSection, CurrentDict)
                 Continue For
             End If
 
@@ -242,8 +244,11 @@ Public Module ModConfig
                 Dim Key As String = Trimmed.Substring(0, ColonIdx).Trim()
                 Dim Value As String = Trimmed.Substring(ColonIdx + 1).Trim()
                 Value = StripInlineComment(Value)
+                If (Value.StartsWith("'") OrElse Value.StartsWith(""""c)) AndAlso
+                   (Value.Length < 2 OrElse Value(0) <> Value(Value.Length - 1)) Then Throw New InvalidDataException()
                 Value = TrimQuoted(Value)
-                Result(Key) = ParseValue(Key, Value)
+                Result.Add(Key, ParseValue(Key, Value))
+                CurrentDict = Nothing
                 Continue For
             End If
 
@@ -252,10 +257,13 @@ Public Module ModConfig
                 Dim Key As String = Trimmed.Substring(0, ColonIdx).Trim()
                 Dim Value As String = Trimmed.Substring(ColonIdx + 1).Trim()
                 Value = StripInlineComment(Value)
+                If (Value.StartsWith("'") OrElse Value.StartsWith(""""c)) AndAlso
+                   (Value.Length < 2 OrElse Value(0) <> Value(Value.Length - 1)) Then Throw New InvalidDataException()
                 Value = TrimQuoted(Value)
-                CurrentDict(Key) = ParseValue(Key, Value)
+                CurrentDict.Add(Key, ParseValue(Key, Value))
                 Continue For
             End If
+            Throw New InvalidDataException("配置行格式无效。")
         Next
 
         Return Result
@@ -297,14 +305,12 @@ Public Module ModConfig
     ''' </summary>
     Private Function ParseValue(Key As String, Value As String) As Object
         If Value = "" Then Return Nothing
+        If IsAlwaysStringKey(Key) Then Return Value
 
         Dim Lower As String = Value.ToLower()
         If Lower = "true" Then Return True
         If Lower = "false" Then Return False
         If Lower = "null" OrElse Lower = "~" Then Return Nothing
-
-        ' 学号 / 密码一类的键：不做任何数字推断
-        If IsAlwaysStringKey(Key) Then Return Value
 
         ' 前导零（例如 001234567890）必须保持字符串形态
         If Value.Length > 1 AndAlso Value.StartsWith("0") AndAlso Not Value.Contains(".") Then Return Value
@@ -396,40 +402,48 @@ Public Module ModConfig
     ''' <summary>
     ''' 从指定路径读取 v4 配置（测试用；生产代码请用 LoadAppConfig）。
     ''' </summary>
-    Public Function LoadAppConfigFrom(ConfigPath As String) As AppConfig
-        If Not File.Exists(ConfigPath) Then
-            Dim Fresh As AppConfig = GetDefaultAppConfig()
-            WriteConfigFile(ConfigPath, Fresh)
-            Return Fresh
-        End If
+    Private Function Unavailable(Message As String) As AppConfig
+        Dim Cfg = GetDefaultAppConfig()
+        Cfg.StorageError = Message
+        Cfg.Warnings.Add(Message)
+        Return Cfg
+    End Function
 
-        Dim Raw As Dictionary(Of String, Object) = ReadRawConfig(ConfigPath)
-        If Raw Is Nothing OrElse Raw.Count = 0 Then
-            Log("配置文件无法解析，已回退到默认配置")
-            Dim Fallback As AppConfig = GetDefaultAppConfig()
-            Fallback.Warnings.Add("配置文件无法解析，已回退到默认配置。")
-            Return Fallback
-        End If
+    Public Function LoadAppConfigFrom(ConfigPath As String, Optional ReadOnlyMode As Boolean = False) As AppConfig
+        Try
+            If Not File.Exists(ConfigPath) Then
+                Dim Fresh = GetDefaultAppConfig()
+                If Not ReadOnlyMode Then WriteConfigFile(ConfigPath, Fresh)
+                Return Fresh
+            End If
 
-        Dim Version As Integer = GetConfigVersion(Raw)
+            Dim Raw = ReadRawConfig(ConfigPath)
+            If Raw Is Nothing Then Return Unavailable("读取配置文件失败，请检查文件权限或格式。")
+            Dim Version = GetConfigVersion(Raw)
+            If Version > CurrentConfigVersion Then
+                Return Unavailable("配置文件格式版本为 v" & Version & "，请更新本程序。")
+            End If
+            If Version = 3 AndAlso GetSubDict(Raw, ConfigKeys.LoginData) IsNot Nothing Then
+                If ReadOnlyMode Then Return Unavailable("旧配置需要先通过主程序迁移。")
+                Dim Migration = MigrateToV4(ConfigPath, Raw)
+                If Not Migration.Migrated Then Return Unavailable(Migration.Message)
+                Return Migration.Config
+            End If
+            If Not IsV4(Raw) Then Return Unavailable("配置文件损坏或版本不支持，已保留原文件。")
+            Return ParseAppConfig(Raw)
+        Catch ex As Exception
+            Log(ex, "配置读写失败")
+            Return Unavailable("无法读写配置，请检查文件权限、磁盘空间和文件格式。")
+        End Try
+    End Function
 
-        If Version > CurrentConfigVersion Then
-            Dim TooNew As AppConfig = GetDefaultAppConfig()
-            TooNew.Warnings.Add("配置文件格式版本为 v" & Version & "，高于本程序支持的 v" &
-                                CurrentConfigVersion & "，请更新本程序。")
-            Log("警告：配置文件版本过高（v" & Version & "）")
-            Return TooNew
-        End If
-
-        If Version < CurrentConfigVersion Then
-            Dim Migration As MigrationResult = MigrateToV4(ConfigPath, Raw)
-            If Migration.Config IsNot Nothing Then Return Migration.Config
-            Dim Failed As AppConfig = GetDefaultAppConfig()
-            Failed.Warnings.Add(Migration.Message)
-            Return Failed
-        End If
-
-        Return ParseAppConfig(Raw)
+    Private Function IsV4(Raw As Dictionary(Of String, Object)) As Boolean
+        If Raw Is Nothing OrElse GetConfigVersion(Raw) <> CurrentConfigVersion Then Return False
+        Dim Account = GetSubDict(Raw, ConfigKeys.Account)
+        Dim Auth = GetSubDict(Raw, ConfigKeys.Auth)
+        Return Account IsNot Nothing AndAlso Account.ContainsKey(ConfigKeys.UserId) AndAlso
+               Account.ContainsKey(ConfigKeys.PasswordProtected) AndAlso Auth IsNot Nothing AndAlso
+               Auth.ContainsKey(ConfigKeys.OperatorKey)
     End Function
 
     ''' <summary>保存 v4 配置。密码在此处经 DPAPI 保护后落盘。</summary>
@@ -441,7 +455,8 @@ Public Module ModConfig
     ''' 写入指定路径（测试用；生产代码请用 SaveAppConfig）。
     ''' </summary>
     Public Sub SaveAppConfigTo(ConfigPath As String, Cfg As AppConfig)
-        If Cfg Is Nothing Then Return
+        If Cfg Is Nothing Then Throw New ArgumentNullException(NameOf(Cfg))
+        If Cfg.StorageError.Length > 0 Then Throw New IOException(Cfg.StorageError)
         Cfg.Version = CurrentConfigVersion
         WriteConfigFile(ConfigPath, Cfg)
     End Sub
@@ -453,7 +468,7 @@ Public Module ModConfig
 
     Private Function ReadRawConfig(ConfigPath As String) As Dictionary(Of String, Object)
         Try
-            Dim Lines As String() = File.ReadAllLines(ConfigPath, Text.Encoding.UTF8)
+            Dim Lines As String() = File.ReadAllLines(ConfigPath, New Text.UTF8Encoding(False, True))
             Return ParseYamlLines(Lines)
         Catch ex As Exception
             Log(ex, "读取配置文件失败")
@@ -595,13 +610,37 @@ Public Module ModConfig
         Return Header & Sb.ToString()
     End Function
 
-    Private Sub WriteConfigFile(ConfigPath As String, Cfg As AppConfig)
+    ' 临时文件与目标同卷。写入或校验失败时，旧文件和运行中的设置均保持原样。
+    Private Sub WriteConfigFile(ConfigPath As String, Cfg As AppConfig, Optional Migration As Boolean = False)
+        Dim Target = Path.GetFullPath(ConfigPath)
+        Directory.CreateDirectory(Path.GetDirectoryName(Target))
+        Dim Temp = Target & "." & Guid.NewGuid().ToString("N") & ".tmp"
+        Cfg.[Function].ReconnectInterval = Math.Max(1, Math.Min(99, Cfg.[Function].ReconnectInterval))
         Try
-            Dim Dir = Path.GetDirectoryName(ConfigPath)
-            If Not String.IsNullOrEmpty(Dir) AndAlso Not Directory.Exists(Dir) Then Directory.CreateDirectory(Dir)
-            File.WriteAllText(ConfigPath, BuildConfigText(Cfg), Text.Encoding.UTF8)
-        Catch ex As Exception
-            Log(ex, "保存配置文件失败")
+            Dim Content = BuildConfigText(Cfg)
+            File.WriteAllText(Temp, Content, Text.Encoding.UTF8)
+            Dim Raw = ReadRawConfig(Temp)
+            If Not IsV4(Raw) Then Throw New InvalidDataException("配置结构校验失败。")
+            Dim Check = ParseAppConfig(Raw)
+            If Check.User.UserId <> Cfg.User.UserId OrElse Check.User.Password <> Cfg.User.Password OrElse
+               Check.User.[Operator] <> Cfg.User.[Operator] OrElse
+               Check.[Function].AutoReconnect <> Cfg.[Function].AutoReconnect OrElse
+               Check.[Function].ReconnectInterval <> Cfg.[Function].ReconnectInterval Then
+                Throw New InvalidDataException("配置回读校验失败。")
+            End If
+            If File.Exists(Target) Then
+                Dim Existing = ReadRawConfig(Target)
+                If Migration Then
+                    If Existing Is Nothing OrElse GetConfigVersion(Existing) <> 3 Then Throw New InvalidDataException()
+                ElseIf Not IsV4(Existing) Then
+                    Throw New InvalidDataException("原配置不可读或版本不兼容。")
+                End If
+                File.Replace(Temp, Target, Nothing)
+            Else
+                File.Move(Temp, Target)
+            End If
+        Finally
+            If File.Exists(Temp) Then File.Delete(Temp)
         End Try
     End Sub
 
@@ -663,6 +702,10 @@ Public Module ModConfig
             Result.Message = "配置已是 v" & Result.FromVersion & "，无需迁移。"
             Return Result
         End If
+        If Result.FromVersion <> 3 OrElse GetSubDict(Source, ConfigKeys.LoginData) Is Nothing Then
+            Result.Message = "仅支持迁移具有登录信息段的 v3 文件。"
+            Return Result
+        End If
 
         ' ---- 1. 先备份 ----
         Dim BackupPath As String = GetLegacyBackupPath(ConfigFile)
@@ -710,7 +753,12 @@ Public Module ModConfig
         End If
 
         ' ---- 3. 写入 v4 ----
-        WriteConfigFile(ConfigFile, Cfg)
+        Try
+            WriteConfigFile(ConfigFile, Cfg, Migration:=True)
+        Catch ex As Exception
+            Result.Message = "迁移写入失败，已保留原文件及备份。"
+            Return Result
+        End Try
 
         ' ---- 4. 确认写入成功后才算迁移完成 ----
         Dim Verify = ReadRawConfig(ConfigFile)
@@ -815,72 +863,13 @@ Public Module ModConfig
         Return True
     End Function
 
-    ''' <summary>
-    ''' 旧入口：就地改写 function 段（PageStatus 用它保存自动重连设置）。
-    ''' 只改文件里对应的行、不重建文件，因此对 v4 结构同样安全。
-    ''' </summary>
-    Public Sub WriteCfg(Cfg As Dictionary(Of String, Object))
-        Dim ConfigPath As String = GetConfigPath()
-        Dim Lines As String()
-        Try
-            Lines = File.ReadAllLines(ConfigPath, Text.Encoding.UTF8)
-        Catch ex As Exception
-            Log(ex, "读取配置文件失败，无法写入")
-            Return
-        End Try
-
-        Dim AutoReconnectVal As String = "false"
-        Dim ReconnectIntervalVal As String = "5"
-
-        Dim FunctionCfg = GetFunctionDict(Cfg)
-        If FunctionCfg IsNot Nothing Then
-            If FunctionCfg.ContainsKey(ConfigKeys.AutoReconnect) Then AutoReconnectVal = FunctionCfg(ConfigKeys.AutoReconnect).ToString().ToLower()
-            If FunctionCfg.ContainsKey(ConfigKeys.ReconnectInterval) Then ReconnectIntervalVal = FunctionCfg(ConfigKeys.ReconnectInterval).ToString()
-        End If
-
-        Dim HasAuto As Boolean = False
-        Dim HasInterval As Boolean = False
-        Dim NewLines As New List(Of String)
-
-        For Each Line As String In Lines
-            Dim Trimmed As String = Line.TrimStart()
-            If Trimmed.StartsWith("auto_reconnect:") Then
-                Dim Indent As String = Line.Substring(0, Line.Length - Trimmed.Length)
-                NewLines.Add(Indent & "auto_reconnect: " & AutoReconnectVal)
-                HasAuto = True
-            ElseIf Trimmed.StartsWith("reconnect_interval:") Then
-                Dim Indent As String = Line.Substring(0, Line.Length - Trimmed.Length)
-                NewLines.Add(Indent & "reconnect_interval: " & ReconnectIntervalVal)
-                HasInterval = True
-            Else
-                NewLines.Add(Line)
-            End If
-        Next
-
-        If Not HasAuto OrElse Not HasInterval Then
-            Dim InsertLines As New List(Of String)
-            For i As Integer = 0 To NewLines.Count - 1
-                InsertLines.Add(NewLines(i))
-                ' 兼容更早的配置模板：在旧的 disconnect_network 行后补写
-                If NewLines(i).TrimStart().StartsWith("disconnect_network:") Then
-                    If Not HasAuto Then
-                        Dim Indent As String = NewLines(i).Substring(0, NewLines(i).Length - NewLines(i).TrimStart().Length)
-                        InsertLines.Add(Indent & "auto_reconnect: " & AutoReconnectVal)
-                        InsertLines.Add(Indent & "reconnect_interval: " & ReconnectIntervalVal)
-                        HasAuto = True : HasInterval = True
-                    End If
-                End If
-            Next
-            NewLines = InsertLines
-        End If
-
-        Try
-            File.WriteAllText(ConfigPath, String.Join(vbCrLf, NewLines) & vbCrLf, Text.Encoding.UTF8)
-        Catch ex As Exception
-            Log(ex, "写入配置文件失败")
-        End Try
+    Public Sub SaveSettings(ConfigPath As String, AutoReconnect As Boolean, Interval As Integer)
+        Dim Current = LoadAppConfigFrom(ConfigPath)
+        If Current.StorageError.Length > 0 Then Throw New IOException(Current.StorageError)
+        Current.[Function].AutoReconnect = AutoReconnect
+        Current.[Function].ReconnectInterval = Interval
+        SaveAppConfigTo(ConfigPath, Current)
     End Sub
-
 
 #End Region
 

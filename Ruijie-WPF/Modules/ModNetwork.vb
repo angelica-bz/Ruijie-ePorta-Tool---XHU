@@ -4,17 +4,42 @@ Imports Microsoft.VisualBasic
 
 Public Module ModNetwork
 
-    ''' <summary>
-    ''' 把请求绑定到指定本机地址（用于绕开 VPN/TUN 抢路由）。
-    ''' 地址为空或非法时保持默认路由，不做任何改动。
-    ''' </summary>
+    ' 监控只在自己的工作线程上设置令牌。取消时中止正在进行的请求。
+    <ThreadStatic>
+    Friend OperationToken As CancellationToken
+
     Public Sub BindRequestToLocalAddress(Req As HttpWebRequest, BindAddress As String)
-        If Req Is Nothing OrElse String.IsNullOrEmpty(BindAddress) Then Return
-        Dim LocalAddress As Net.IPAddress = Nothing
-        If Not Net.IPAddress.TryParse(BindAddress.Trim(), LocalAddress) Then Return
+        OperationToken.ThrowIfCancellationRequested()
+        Req.Proxy = Nothing
+        Req.AllowAutoRedirect = False
+        Req.ReadWriteTimeout = Req.Timeout
+        Req.ConnectionGroupName = "campus:" & If(BindAddress, "")
+        If String.IsNullOrEmpty(BindAddress) Then
+            Req.ServicePoint.BindIPEndPointDelegate = Nothing
+            Return
+        End If
+        Dim LocalAddress = IPAddress.Parse(BindAddress.Trim())
         Req.ServicePoint.BindIPEndPointDelegate =
-            Function(servicePoint, remoteEndPoint, retryCount) New Net.IPEndPoint(LocalAddress, 0)
+            Function(Point, Remote, Retry)
+                If Retry > 0 Then Throw New IOException("指定的出口无法绑定。")
+                Return New IPEndPoint(LocalAddress, 0)
+            End Function
     End Sub
+
+    Friend Function ReadResponse(Resp As HttpWebResponse) As String
+        Const MaxChars As Integer = 1024 * 1024
+        Using Reader As New StreamReader(Resp.GetResponseStream(), Text.Encoding.UTF8)
+            Dim Buffer(4095) As Char
+            Dim Body As New Text.StringBuilder()
+            Do
+                OperationToken.ThrowIfCancellationRequested()
+                Dim Count = Reader.Read(Buffer, 0, Buffer.Length)
+                If Count = 0 Then Return Body.ToString()
+                If Body.Length + Count > MaxChars Then Throw New InvalidDataException("门户响应过大。")
+                Body.Append(Buffer, 0, Count)
+            Loop
+        End Using
+    End Function
 
     ''' <summary>默认 User-Agent。公开给动态认证链路复用，避免两处各写一份。</summary>
     Public Const DefaultUserAgent As String =
@@ -24,20 +49,20 @@ Public Module ModNetwork
 
 #Region "网络检测"
 
-    Public Function TestInternet(Optional Host As String = "http://connect.rom.miui.com/generate_204", Optional Timeout As Integer = 1) As Boolean
+    Public Function TestInternet(Optional Host As String = "http://connect.rom.miui.com/generate_204",
+                                 Optional Timeout As Integer = 1, Optional BindAddress As String = "") As Boolean
         Try
             Dim Req As HttpWebRequest = CType(WebRequest.Create(Host), HttpWebRequest)
             Req.Method = "HEAD"
             Req.Timeout = Timeout * 1000
-            Req.AllowAutoRedirect = True
-
-            Using Resp As HttpWebResponse = CType(Req.GetResponse(), HttpWebResponse)
-                If Host.EndsWith("generate_204") Then
-                    Return Resp.StatusCode = HttpStatusCode.NoContent
-                End If
-                Dim Code As Integer = Resp.StatusCode
-                Return (Code >= 200 AndAlso Code <= 208) OrElse Code = 226
+            BindRequestToLocalAddress(Req, BindAddress)
+            Using Registration = OperationToken.Register(AddressOf Req.Abort),
+                  Resp = DirectCast(Req.GetResponse(), HttpWebResponse)
+                Return Resp.StatusCode = HttpStatusCode.NoContent
             End Using
+        Catch ex As WebException
+            ex.Response?.Dispose()
+            Return False
         Catch ex As Exception
             Return False
         End Try
@@ -115,40 +140,34 @@ Public Module ModNetwork
             BindRequestToLocalAddress(Req, BindAddress)
 
             For Each Kvp In Headers
-                Select Case Kvp.Key.ToLower()
+                Select Case Kvp.Key.ToLowerInvariant()
                     Case "content-type"
                         Req.ContentType = Kvp.Value
                     Case "accept"
                         Req.Accept = Kvp.Value
                     Case "user-agent"
                         Req.UserAgent = Kvp.Value
-                    Case "host"
-                        ' Skip - set by framework
+                    Case "referer"
+                        Req.Referer = Kvp.Value
+                    Case "host", "connection"
+                        Continue For
                     Case Else
-                        Try
-                            Req.Headers(Kvp.Key) = Kvp.Value
-                        Catch
-                        End Try
+                        Req.Headers(Kvp.Key) = Kvp.Value
                 End Select
             Next
 
-            If Data IsNot Nothing AndAlso Data.Count > 0 Then
-                Dim PostData As String = EncodeFormData(Data)
-                Dim Bytes As Byte() = Text.Encoding.UTF8.GetBytes(PostData)
+            Using Registration = OperationToken.Register(AddressOf Req.Abort)
+                Dim Bytes = Text.Encoding.UTF8.GetBytes(If(Data Is Nothing, "", EncodeFormData(Data)))
                 Req.ContentLength = Bytes.Length
-                Using ReqStream = Req.GetRequestStream()
-                    ReqStream.Write(Bytes, 0, Bytes.Length)
-                End Using
-            Else
-                Req.ContentLength = 0
-            End If
-
-            Using Resp As HttpWebResponse = CType(Req.GetResponse(), HttpWebResponse)
-                Using Reader As New StreamReader(Resp.GetResponseStream(), Text.Encoding.UTF8)
-                    Dim Body As String = Reader.ReadToEnd()
-                    ' 只记录状态码与长度供验收核对，正文不落地
-                    ModAuthTrace.ObserveHttpResponse(CInt(Resp.StatusCode), Text.Encoding.UTF8.GetByteCount(Body),
-                                                     If(Url, ""))
+                If Bytes.Length > 0 Then
+                    Using ReqStream = Req.GetRequestStream()
+                        ReqStream.Write(Bytes, 0, Bytes.Length)
+                    End Using
+                End If
+                Using Resp = DirectCast(Req.GetResponse(), HttpWebResponse)
+                    If CInt(Resp.StatusCode) <> 200 Then Throw New IOException("门户响应状态异常。")
+                    Dim Body = ReadResponse(Resp)
+                    ModAuthTrace.ObserveHttpResponse(CInt(Resp.StatusCode), Text.Encoding.UTF8.GetByteCount(Body), Url)
                     Return ParseJsonResponse(Body)
                 End Using
             End Using
@@ -158,7 +177,8 @@ Public Module ModNetwork
                 Dim Resp = CType(ex.Response, HttpWebResponse)
                 ModAuthTrace.ObserveHttpResponse(CInt(Resp.StatusCode), 0, If(Url, ""))
                 Result("result") = "error"
-                Result("message") = "HTTP " & CType(Resp.StatusCode, Integer) & ": " & Resp.StatusDescription
+                Result("message") = "HTTP " & CInt(Resp.StatusCode)
+                Resp.Dispose()
             Else
                 Result("result") = "error"
                 Result("message") = ex.Message
@@ -189,10 +209,17 @@ Public Module ModNetwork
     Public Function LoginPayload(Payload As AuthPayload,
                                  Server As String,
                                  Headers As Dictionary(Of String, String),
-                                 Optional Timeout As Integer = 10) As Dictionary(Of String, Object)
+                                 Optional Timeout As Integer = 10,
+                                 Optional BindAddress As String = "") As Dictionary(Of String, Object)
+        If Payload Is Nothing OrElse Not Payload.PasswordEncrypt OrElse
+           String.IsNullOrEmpty(Payload.Password) OrElse
+           Not Text.RegularExpressions.Regex.IsMatch(Payload.Password, "\A[0-9a-fA-F]+(?: [0-9a-fA-F]+)*\z") OrElse
+           Not String.Equals(Server.TrimEnd("/"c), ModConfig.SchoolServer, StringComparison.OrdinalIgnoreCase) Then
+            Throw New InvalidOperationException("登录目标或密码加密状态无效，已停止提交。")
+        End If
         Dim Request As LoginRequest = BuildLoginRequest(Payload, Server, Headers)
         ModAuthTrace.CountLogin()
-        Return PostJson(Request.Url, Payload.ToLoginData(), Headers, Timeout)
+        Return PostJson(Request.Url, Payload.ToLoginData(), Headers, Timeout, BindAddress)
     End Function
 
     ''' <summary>
@@ -242,34 +269,18 @@ Public Module ModNetwork
     Public Function TcpProbe(Url As String, Optional Timeout As Integer = 2,
                              Optional BindAddress As String = "") As Boolean
         Try
-            Dim Host As String = StripScheme(Url)
-            Dim Port As Integer = 80
-            Dim ColonIdx As Integer = Host.IndexOf(":"c)
-            If ColonIdx > 0 Then
-                Integer.TryParse(Host.Substring(ColonIdx + 1), Port)
-                Host = Host.Substring(0, ColonIdx)
-            End If
-            Dim SlashIdx As Integer = Host.IndexOf("/"c)
-            If SlashIdx > 0 Then Host = Host.Substring(0, SlashIdx)
-
+            Dim Target As New Uri(Url)
+            OperationToken.ThrowIfCancellationRequested()
             Using Client As New Net.Sockets.TcpClient()
-                ' 绑定本地地址：不绑的话会走默认路由，可能被 VPN/TUN 接管
-                Dim Local As Net.IPAddress = Nothing
-                If Not String.IsNullOrEmpty(BindAddress) AndAlso
-                   Net.IPAddress.TryParse(BindAddress.Trim(), Local) Then
-                    Try
-                        Client.Client.Bind(New Net.IPEndPoint(Local, 0))
-                    Catch
-                        ' 绑不上就退回默认路由，不要因此判成「不可达」
-                    End Try
+                If Not String.IsNullOrEmpty(BindAddress) Then
+                    Client.Client.Bind(New IPEndPoint(IPAddress.Parse(BindAddress.Trim()), 0))
                 End If
-
-                Dim Ar = Client.BeginConnect(Host, Port, Nothing, Nothing)
-                If Ar.AsyncWaitHandle.WaitOne(Timeout * 1000) Then
+                Dim Ar = Client.BeginConnect(Target.Host, Target.Port, Nothing, Nothing)
+                Using Done = Ar.AsyncWaitHandle
+                    If WaitHandle.WaitAny({Done, OperationToken.WaitHandle}, Timeout * 1000) <> 0 Then Return False
                     Client.EndConnect(Ar)
                     Return True
-                End If
-                Return False
+                End Using
             End Using
         Catch
             Return False
@@ -418,7 +429,7 @@ Public Module ModNetwork
     ''' <summary>与 <see cref="ResolveBindAddress"/> 同源，但额外给出「为什么选它」。</summary>
     Public Class BindResolution
         Public Property Address As String = ""
-        ''' <summary>Physical / Fallback / None</summary>
+        ''' <summary>Physical / None</summary>
         Public Property Source As String = "None"
         Public Property InterfaceName As String = ""
         Public Property Candidates As Integer = 0
@@ -445,19 +456,6 @@ Public Module ModNetwork
             Result.Address = Best.Address
             Result.InterfaceName = Best.InterfaceName
             Result.Source = "Physical"
-            Return Result
-        End If
-
-        ' 一个可用的物理网卡都没有：退而求其次，挑一个「不是明显保留」的地址，
-        ' 总比完全不绑、任由 TUN 接管要好。
-        Dim Fallback As BindCandidate = RankCandidates(All).FirstOrDefault(
-            Function(C) Not If(C.Address, "").StartsWith("127.") AndAlso
-                        Not If(C.Address, "").StartsWith("169.254."))
-        If Fallback IsNot Nothing Then
-            Result.Address = Fallback.Address
-            Result.InterfaceName = Fallback.InterfaceName
-            Result.Source = "Fallback"
-            Result.Note = "没有识别到可用的物理网卡，退回第一个非保留地址"
             Return Result
         End If
 

@@ -5,9 +5,9 @@ Imports Microsoft.VisualBasic
 ''' 开发期**真实环境验收**（--accept）。
 '''
 ''' 与另外两个入口的区别：
-'''   --test     纯离线，125 项单元测试，不碰网络。
+'''   --test     离线单元测试。
 '''   --diagnose **只读**：探测 + 门户 TCP + 发现分类，不改变认证状态。
-'''   --e2e       真实端到端：会登出、会登录，但只给一个笼统的 PASS/FAIL。
+'''   --e2e       复用同一验收链，保留旧退出码。
 '''   --accept    真实端到端，且**按阶段**给出 PASS/FAIL，
 '''               并把每个关键动态量（queryString 参数存在性、公钥长度、
 '''               密文长度、userId 后缀、自动重连的三项计数）单独核对。
@@ -92,9 +92,11 @@ Public Module ModAcceptTests
         Return OutcomeBlocked
     End Function
 
-    Private Function AllPassed() As Boolean
+    Friend Function StagesPassed(Stages As IDictionary(Of String, String), WithReconnect As Boolean) As Boolean
         For Each Name In StageOrder
-            If OutcomeOf(Name) <> OutcomePass Then Return False
+            If Not Stages.ContainsKey(Name) Then Return False
+            If Not WithReconnect AndAlso Name = "Auto Reconnect" AndAlso Stages(Name) = OutcomeSkip Then Continue For
+            If Stages(Name) <> OutcomePass Then Return False
         Next
         Return True
     End Function
@@ -137,9 +139,6 @@ Public Module ModAcceptTests
         If Not String.IsNullOrEmpty(Extra) Then Console.WriteLine(Extra)
         Console.WriteLine()
 
-        ' 诊断已经出完，接下来只做一件事：尽量别把用户的网断着。
-        TryRestore()
-
         WriteSummary()
         Return If(Results("Configuration") = OutcomePass, ExitFail, ExitBlocked)
     End Function
@@ -149,25 +148,34 @@ Public Module ModAcceptTests
     ''' 验收过程中只要登出过，失败退出时机器就会断网；这里补一次认证，
     ''' 用的是与正常「连接」完全相同的链路。失败也不影响已经给出的诊断结论。
     ''' </summary>
+    Private _NeedsRestore As Boolean
+    Private _ManualRequired As Boolean
+
     Private Sub TryRestore()
         Console.WriteLine("NETWORK STATE AFTER ACCEPT:")
-        If SafeInternet() Then
-            Console.WriteLine("  Internet   : connected（仍处于已认证状态）")
-            Console.WriteLine()
+        If _ManualRequired Then
+            Console.WriteLine("  需要人工处理，请在校园门户检查账号或验证码。")
             Return
         End If
-
-        Console.WriteLine("  Internet   : unauthenticated（验收过程中已登出，正在尽力恢复…）")
+        If TryDiscoverCurrentUserIndex(SchoolServer, 3, _BindAddress) <> "" Then
+            Console.WriteLine("  Restore    : 已确认原出口存在校园会话")
+            Return
+        End If
+        Console.WriteLine("  验收已登出，正在尝试恢复原出口的会话…")
         Try
-            Dim Cfg As AppConfig = ModConfig.LoadAppConfig()
+            Dim Cfg As AppConfig = ModConfig.LoadAppConfigFrom(GetConfigPath(), ReadOnlyMode:=True)
             If Cfg IsNot Nothing AndAlso Not Cfg.PasswordNeedsReentry AndAlso
                Not String.IsNullOrEmpty(Cfg.User.UserId) Then
                 Dim Context As RuntimeAuthContext = ModAuthentication.BuildRuntimeAuthContext(
                     Cfg, "", _BindAddress)
                 If Context.IsValid Then
-                    Dim Restore As AuthenticationResult = ModAuthentication.Authenticate(Context.Account)
-                    Console.WriteLine("  Restore    : " & If(Restore.Success, "success", "failed —— " & ModAuthentication.DescribeFailure(Restore)))
-                    Console.WriteLine("  Internet   : " & If(SafeInternet(), "connected", "still unauthenticated"))
+                    Dim Restore = ModAuthentication.Authenticate(Context.Account, Context.ProbeUrl, Context.Server,
+                                                                   Context.Timeout, Context.BindAddress, OnlyBound:=True)
+                    Dim Confirmed = Restore.Success AndAlso
+                        (TryDiscoverCurrentUserIndex(Context.Server, 3, _BindAddress) <> "" OrElse
+                         (Restore.LoginResult IsNot Nothing AndAlso WaitForInternet(10)))
+                    Console.WriteLine("  Restore    : " & If(Confirmed, "已复核连接", "未确认恢复，请手动检查校园网"))
+                    Console.WriteLine("  Internet   : " & If(SafeInternet(), "connected", "not confirmed"))
                 Else
                     Console.WriteLine("  Restore    : skipped（" & Context.ErrorMessage & "）")
                 End If
@@ -180,9 +188,20 @@ Public Module ModAcceptTests
         Console.WriteLine()
     End Sub
 
+    ' 与 security.js 的 biToHex 一致，每个 16 位数字占 4 个字符，省略高位的零数字。
+    Friend Function ValidCipherBlocks(Cipher As String, ModulusLength As Integer) As Boolean
+        If String.IsNullOrEmpty(Cipher) Then Return False
+        Dim Limit = ((ModulusLength + 3) \ 4) * 4
+        For Each Part In Cipher.Split(" "c)
+            If Part.Length = 0 OrElse Part.Length > Limit OrElse Part.Length Mod 4 <> 0 OrElse
+               Not Part.All(Function(C) Uri.IsHexDigit(C)) Then Return False
+        Next
+        Return True
+    End Function
+
     Private Function SafeInternet() As Boolean
         Try
-            Return ModNetwork.TestInternet(Timeout:=3)
+            Return ModNetwork.TestInternet(Timeout:=3, BindAddress:=_BindAddress)
         Catch
             Return False
         End Try
@@ -197,11 +216,11 @@ Public Module ModAcceptTests
     ''' 反过来，窗口内始终不通才是真的有问题。
     ''' </summary>
     Private Function WaitForInternet(Optional Seconds As Integer = 20) As Boolean
-        Dim Deadline As DateTime = DateTime.Now.AddSeconds(Seconds)
+        Dim Timer = Diagnostics.Stopwatch.StartNew()
         Do
             If SafeInternet() Then Return True
             Thread.Sleep(1000)
-        Loop While DateTime.Now < Deadline
+        Loop While Timer.Elapsed.TotalSeconds < Seconds
         Return False
     End Function
 
@@ -231,7 +250,19 @@ Public Module ModAcceptTests
     Public Function Run(Optional BindAddress As String = "",
                         Optional Timeout As Integer = 15,
                         Optional WithReconnect As Boolean = True) As Integer
+        _NeedsRestore = False
+        _ManualRequired = False
+        Try
+            Return RunCore(BindAddress, Timeout, WithReconnect)
+        Catch ex As Exception
+            Console.WriteLine("验收异常：" & ex.GetType().Name)
+            Return ExitFail
+        Finally
+            If _NeedsRestore Then TryRestore()
+        End Try
+    End Function
 
+    Private Function RunCore(BindAddress As String, Timeout As Integer, WithReconnect As Boolean) As Integer
         Results.Clear()
         Details.Clear()
         _BindAddress = If(BindAddress, "")
@@ -243,7 +274,7 @@ Public Module ModAcceptTests
         ' ============================================================
         Dim Cfg As AppConfig = Nothing
         Try
-            Cfg = ModConfig.LoadAppConfig()
+            Cfg = ModConfig.LoadAppConfigFrom(GetConfigPath(), ReadOnlyMode:=True)
         Catch ex As Exception
             Head(1, "Configuration")
             Item("Result", "读取失败：" & ex.Message)
@@ -289,7 +320,12 @@ Public Module ModAcceptTests
 
         ' 本次验收实际使用的出口地址：BuildRuntimeAuthContext 已经自动解析过。
         ' 不带 --bind 时这里就是自动解析的结果 —— 与 GUI「连接」走的是同一条路。
-        Dim EffectiveBind As String = Context.BindAddress
+        Dim Sample = New CampusTransport(BindAddress).Probe()
+        If Not Sample.Session AndAlso Not Sample.NeedsLogin Then
+            Return Abort("Portal Redirect", "未确认校园网会话或登录页，未改变网络状态。")
+        End If
+        Dim EffectiveBind = Sample.Address
+        Context.BindAddress = EffectiveBind
         _BindAddress = EffectiveBind
         Item("BindAddress", If(String.IsNullOrEmpty(EffectiveBind), "(默认路由)", EffectiveBind))
 
@@ -297,16 +333,17 @@ Public Module ModAcceptTests
         ' [2] 进入未认证状态
         ' ============================================================
         Head(2, "进入未认证状态")
-        Dim OnlineBefore As Boolean = SafeInternet()
-        Item("Internet (before)", If(OnlineBefore, "connected", "already unauthenticated"))
+        Dim OnlineBefore As Boolean = Sample.Session
+        Item("Campus session (before)", If(OnlineBefore, "connected", "already unauthenticated"))
 
         If OnlineBefore Then
             ' 先确认有没有现成的 userIndex；没有就现查一次
-            Dim UserIndex As String = ModAuthentication.TryDiscoverCurrentUserIndex(Context.Server, Timeout)
+            Dim UserIndex = ModAuthentication.TryDiscoverCurrentUserIndex(Context.Server, Timeout, EffectiveBind)
             Item("UserIndex", If(String.IsNullOrEmpty(UserIndex), "not obtained", "obtained"))
 
             Dim LogoutFirst As ModAuthentication.LogoutResult =
-                ModAuthentication.LogoutAuthenticated(Context.Server, Timeout)
+                ModAuthentication.LogoutAuthenticated(Context.Server, Timeout, BindAddress:=EffectiveBind)
+            _NeedsRestore = LogoutFirst.Success
             Item("Logout", LogoutFirst.Status.ToString().ToLower())
             If LogoutFirst.Status <> ModAuthentication.PortalLogoutStatus.Success Then
                 Item("Message", LogoutFirst.Message)
@@ -417,6 +454,16 @@ Public Module ModAcceptTests
                                 "(空，无需验证码)", "(非空，门户要求验证码)"))
         Blank()
 
+        If Info IsNot Nothing AndAlso Info.RequiresValidCode Then
+            _ManualRequired = True
+            Verdict("Login", OutcomeBlocked, "请在校园门户完成验证码验证")
+            WriteSummary()
+            Return ExitNeedValidCode
+        End If
+        If Info IsNot Nothing AndAlso Not Info.PasswordEncrypt Then
+            _ManualRequired = True
+            Return Abort("PageInfo", "门户加密未启用，已停止提交。")
+        End If
         If Info Is Nothing OrElse Info.PublicKeyModulus.Length = 0 OrElse Info.PublicKeyExponent.Length = 0 Then
             Return Abort("PageInfo", "pageInfo 未返回可用公钥")
         End If
@@ -425,12 +472,12 @@ Public Module ModAcceptTests
         Item("Modulus hex length", Info.PublicKeyModulus.Length.ToString())
         Item("Exponent", Info.PublicKeyExponent)
         Blank()
-        If Info.PublicKeyModulus.Length <> 256 Then
-            Verdict("PublicKey", OutcomeFail, "modulus 十六进制长度应为 256，实际 " & Info.PublicKeyModulus.Length)
-            WriteSummary()
-            Return ExitFail
+        Dim KeyReason As String = ""
+        If Not ValidatePublicKey(Info.PublicKeyExponent, Info.PublicKeyModulus, KeyReason) Then
+            _ManualRequired = True
+            Return Abort("PublicKey", KeyReason)
         End If
-        Verdict("PublicKey", OutcomePass, "modulus 256 hex / exponent " & Info.PublicKeyExponent)
+        Verdict("PublicKey", OutcomePass, "modulus " & Info.PublicKeyModulus.Length & " hex / exponent " & Info.PublicKeyExponent)
 
         ' ============================================================
         ' [6] Services
@@ -513,13 +560,10 @@ Public Module ModAcceptTests
         Item("CipherLength", CipherHexLength.ToString() & " hex（" & (CipherHexLength \ 2) & " 字节）")
         Blank()
 
-        If CipherHexLength <> 256 Then
-            Verdict("PasswordEncryption", OutcomeFail,
-                    "密文十六进制长度应为 256，实际 " & CipherHexLength)
-            WriteSummary()
-            Return ExitFail
+        If Not ValidCipherBlocks(Cipher, Info.PublicKeyModulus.Trim().Length) Then
+            Return Abort("PasswordEncryption", "密文分块格式或长度不符合当前公钥")
         End If
-        Verdict("PasswordEncryption", OutcomePass, "256 hex / 128 字节")
+        Verdict("PasswordEncryption", OutcomePass, CipherHexLength & " hex")
 
         ' ============================================================
         ' [8] Payload（ModAuth.Build）
@@ -567,27 +611,19 @@ Public Module ModAcceptTests
         End If
         Verdict("Payload", OutcomePass, "service=" & Payload.Service & " / UserIdHasSuffix=False")
 
-        ' ---- 验证码分支：门户要求就先停下，不猜 ----
-        If Info.PasswordEncrypt AndAlso Not String.IsNullOrEmpty(Info.ValidCodeUrl) Then
-            Console.WriteLine("E2E = NEED_VALID_CODE")
-            Console.WriteLine("门户下发了 validCodeUrl，本入口不会自动识别验证码。")
-            Blank()
-            Verdict("Login", OutcomeBlocked, "需要验证码")
-            Verdict("Internet", OutcomeBlocked, "需要验证码")
-            Verdict("Logout", OutcomeBlocked, "需要验证码")
-            Verdict("Second Login", OutcomeBlocked, "需要验证码")
-            Verdict("Auto Reconnect", OutcomeBlocked, "需要验证码")
-            WriteSummary()
-            Console.WriteLine("=== ACCEPT NEED_VALID_CODE (exit 3) ===")
-            Return ExitNeedValidCode
-        End If
 
         ' ============================================================
         ' [9] Login —— 真实登录
         ' ============================================================
         Head(9, "Login（真实提交）")
         Dim Login As AuthenticationResult = ModAuthentication.Authenticate(
-            Account, Context.ProbeUrl, Context.Server, Timeout, EffectiveBind)
+            Account, Context.ProbeUrl, Context.Server, Timeout, EffectiveBind, OnlyBound:=True)
+        If Login.Failure = AuthFailure.ValidCodeRequired Then
+            _ManualRequired = True
+            Verdict("Login", OutcomeBlocked, "需要验证码")
+            WriteSummary()
+            Return ExitNeedValidCode
+        End If
 
         Item("Result", If(Login.LoginResult Is Nothing, "(无登录响应)", Login.LoginResult.Result))
         Item("Message", Login.Message)
@@ -598,7 +634,8 @@ Public Module ModAcceptTests
         End If
         Blank()
 
-        If Not Login.Success Then
+        If Not Login.Success OrElse Login.LoginResult Is Nothing Then
+            _ManualRequired = Login.LoginResult IsNot Nothing
             Console.WriteLine("    失败分类（不猜，直接给结构化字段）:")
             Console.WriteLine("      DiscoveryStatus : " & Login.DiscoveryStatus.ToString())
             Console.WriteLine("      AuthFailure     : " & Login.Failure.ToString())
@@ -621,6 +658,7 @@ Public Module ModAcceptTests
         If Not Online Then
             Return Abort("Internet", "登录返回成功，但 20 秒内外网始终不通")
         End If
+        _NeedsRestore = False
         Verdict("Internet", OutcomePass)
 
         ' ============================================================
@@ -628,7 +666,8 @@ Public Module ModAcceptTests
         ' ============================================================
         Head(11, "Logout")
         Dim LogoutResult As ModAuthentication.LogoutResult =
-            ModAuthentication.LogoutAuthenticated(Context.Server, Timeout)
+            ModAuthentication.LogoutAuthenticated(Context.Server, Timeout, BindAddress:=EffectiveBind)
+        _NeedsRestore = LogoutResult.Success
         Item("Logout", LogoutResult.Status.ToString().ToLower())
         If LogoutResult.Status <> ModAuthentication.PortalLogoutStatus.Success Then
             Item("Message", LogoutResult.Message)
@@ -654,7 +693,13 @@ Public Module ModAcceptTests
         ' ============================================================
         Head(12, "Second Login（不重启程序，完整重跑一遍）")
         Dim Second As AuthenticationResult = ModAuthentication.Authenticate(
-            Account, Context.ProbeUrl, Context.Server, Timeout, EffectiveBind)
+            Account, Context.ProbeUrl, Context.Server, Timeout, EffectiveBind, OnlyBound:=True)
+        If Second.Failure = AuthFailure.ValidCodeRequired Then
+            _ManualRequired = True
+            Verdict("Second Login", OutcomeBlocked, "需要验证码")
+            WriteSummary()
+            Return ExitNeedValidCode
+        End If
 
         Item("DiscoveryStatus", Second.DiscoveryStatus.ToString())
         Item("Result", If(Second.LoginResult Is Nothing, Second.Message, Second.LoginResult.Result))
@@ -662,7 +707,8 @@ Public Module ModAcceptTests
                              "obtained", "none"))
         Blank()
 
-        If Not Second.Success Then
+        If Not Second.Success OrElse Second.LoginResult Is Nothing Then
+            _ManualRequired = Second.LoginResult IsNot Nothing
             Return Abort("Second Login", "第二次登录失败：" & ModAuthentication.DescribeFailure(Second))
         End If
 
@@ -672,6 +718,7 @@ Public Module ModAcceptTests
         If Not SecondOnline Then
             Return Abort("Second Login", "第二次登录返回成功，但 20 秒内外网始终不通")
         End If
+        _NeedsRestore = False
         Verdict("Second Login", OutcomePass)
 
         ' ============================================================
@@ -680,12 +727,10 @@ Public Module ModAcceptTests
         If Not WithReconnect Then
             Verdict("Auto Reconnect", OutcomeSkip, "本次未启用")
             WriteSummary()
-            Return If(AllPassed(), ExitPass, ExitFail)
+            Return If(StagesPassed(Results, False), ExitPass, ExitFail)
         End If
 
         Dim ReconnectCode As Integer = RunReconnectAccept(Context, Timeout)
-        ' 自动重连失败时机器可能仍处于未认证状态，统一在收尾处补一次恢复
-        If ReconnectCode <> ExitPass AndAlso Not SafeInternet() Then TryRestore()
         WriteSummary()
         Return ReconnectCode
     End Function
@@ -707,7 +752,7 @@ Public Module ModAcceptTests
         ModAuthTrace.ResetCounters()
 
         ' 兼容层字典：NetworkMonitor 从这里读开关与间隔
-        Dim MonitorCfg As Dictionary(Of String, Object) = ModConfig.ReadCfg()
+        Dim MonitorCfg As Dictionary(Of String, Object) = ModConfig.ToLegacyDictionary(ModConfig.LoadAppConfigFrom(GetConfigPath(), ReadOnlyMode:=True))
         Dim Func As Dictionary(Of String, Object) = Nothing
         If MonitorCfg.ContainsKey(ConfigKeys.FunctionSection) Then
             Func = TryCast(MonitorCfg(ConfigKeys.FunctionSection), Dictionary(Of String, Object))
@@ -716,49 +761,50 @@ Public Module ModAcceptTests
             Func = New Dictionary(Of String, Object)()
             MonitorCfg(ConfigKeys.FunctionSection) = Func
         End If
-        Func(ConfigKeys.AutoReconnect) = True
+        Func(ConfigKeys.AutoReconnect) = False
         Func(ConfigKeys.ReconnectInterval) = 2
         Item("AutoReconnect(in-memory)", "true（不写回配置文件）")
         Item("ReconnectInterval", "2s")
 
         Dim Monitor As New NetworkMonitor(MonitorCfg, Context.BindAddress)
-        Monitor.Start()
-        Thread.Sleep(2000)
-
-        Dim Snapshot = Monitor.GetSnapshot()
-        Item("Monitor started", YesNo(True))
-        Item("Monitor sees", If(Snapshot.Connected, "Connected", "Disconnected"))
-        Blank()
-
-        If Not Snapshot.Connected Then
-            Monitor.Stop()
-            Verdict("Auto Reconnect", OutcomeFail, "监控启动时未处于已连接状态，无法观测断线事件")
-            Return ExitFail
-        End If
-
-        ' ---- 制造断线：登出 = 真实认证丢失 ----
-        Console.WriteLine("    制造断线：登出（真实认证丢失）")
-        Dim Loss As ModAuthentication.LogoutResult =
-            ModAuthentication.LogoutAuthenticated(Context.Server, Timeout)
-        Item("Logout to simulate loss", Loss.Status.ToString().ToLower())
-        ModAuthentication.ClearSession()
-        Blank()
-
-        ' ---- 等监控发现断线并自动重连 ----
-        Dim Deadline As DateTime = DateTime.Now.AddSeconds(75)
         Dim Recovered As Boolean = False
-        While DateTime.Now < Deadline
-            Thread.Sleep(1000)
-            If SafeInternet() Then
-                Recovered = True
-                Exit While
+        Dim Captcha As Boolean = False
+        Try
+            Monitor.Start()
+            Dim Timer = Diagnostics.Stopwatch.StartNew()
+            While Not Monitor.IsCurrentlyConnected AndAlso Timer.Elapsed.TotalSeconds < 15
+                Thread.Sleep(200)
+            End While
+            If Not Monitor.IsCurrentlyConnected Then
+                Verdict("Auto Reconnect", OutcomeFail, "监控启动时未确认会话，无法观测断线。")
+                Return ExitFail
             End If
-        End While
 
-        ' 让监控把「网络已恢复」也写进日志
-        Thread.Sleep(2500)
-        Monitor.Stop()
-        Thread.Sleep(500)
+            Dim Loss = ModAuthentication.LogoutAuthenticated(Context.Server, Timeout, BindAddress:=Context.BindAddress)
+            If Not Loss.Success Then
+                Verdict("Auto Reconnect", OutcomeFail, "模拟断线时登出失败。")
+                Return ExitFail
+            End If
+            _NeedsRestore = True
+            Monitor.Configure(True, 2)
+            Timer.Restart()
+            While Timer.Elapsed.TotalSeconds < 75
+                Thread.Sleep(500)
+                Dim State = Monitor.GetSnapshot()
+                If State.NeedsManual Then
+                    Captcha = State.NeedsCaptcha
+                    _ManualRequired = True
+                    Exit While
+                End If
+                If State.Connected AndAlso State.RecoveryCount > 0 AndAlso SafeInternet() Then
+                    Recovered = True
+                    _NeedsRestore = False
+                    Exit While
+                End If
+            End While
+        Finally
+            If Not Monitor.Stop() Then _ManualRequired = True
+        End Try
 
         Item("Auto reconnect", OkFail(Recovered))
         Item("Internet", If(Recovered, "CONNECTED", "NOT CONNECTED"))
@@ -785,8 +831,12 @@ Public Module ModAcceptTests
         Item("PublicKey", If(ModAuthTrace.PublicKeyChanged, "Changed", "Unchanged"))
         Blank()
 
-        If Not Recovered Then
-            Verdict("Auto Reconnect", OutcomeFail, "未能在 75 秒内恢复连接")
+        If Captcha Then
+            Verdict("Auto Reconnect", OutcomeBlocked, "需要验证码")
+            Return ExitNeedValidCode
+        End If
+        If Not Recovered OrElse _ManualRequired Then
+            Verdict("Auto Reconnect", OutcomeFail, If(_ManualRequired, "需要人工检查", "未能在 75 秒内恢复连接"))
             Return ExitFail
         End If
 
@@ -823,7 +873,7 @@ Public Module ModAcceptTests
                 " / PasswordEncryption=" & ModAuthTrace.PasswordEncryptionCount &
                 " / Login=" & ModAuthTrace.LoginCount &
                 " / WlanUserIp=" & If(ModAuthTrace.WlanUserIpChanged, "Changed", "Unchanged"))
-        Return If(AllPassed(), ExitPass, ExitFail)
+        Return If(StagesPassed(Results, True), ExitPass, ExitFail)
     End Function
 
 #End Region

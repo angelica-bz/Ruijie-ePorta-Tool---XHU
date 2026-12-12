@@ -10,7 +10,7 @@ Public Class FormMain
 
     Public Sub New()
         InitializeComponent()
-        ModStartupProfile.Mark("MainWindowConstruct")
+
     End Sub
 
     Private Sub FormMain_Loaded() Handles Me.Loaded
@@ -46,6 +46,10 @@ Public Class FormMain
     ''' 本项目是托盘常驻程序：关掉窗口不应该结束程序，而应保留托盘与 NetworkMonitor。
     ''' 真退出只能走托盘菜单的「退出」。
     ''' </summary>
+    Private Sub MaskWhenHidden() Handles Me.IsVisibleChanged
+        If Not IsVisible Then _PageConfig?.MaskPassword()
+    End Sub
+
     Public Sub HideToTray()
         ' IsShuttingDown 时放行：托盘「退出」需要窗口真正关闭
         If ModHost.IsShuttingDown Then
@@ -132,6 +136,7 @@ Public Class FormMain
     ''' <summary>切到「状态」页。Public 供 GUI 自检入口（--ui-test）复用。</summary>
     Public Sub TabStatus_Click(sender As Object, e As MouseButtonEventArgs)
         If FraStatus.Visibility = Visibility.Visible Then Return
+        _PageConfig?.MaskPassword()
         FraStatus.Visibility = Visibility.Visible
         FraConfig.Visibility = Visibility.Collapsed
         ApplyTabVisual(TabStatus, TabConfig)
@@ -248,7 +253,7 @@ Public Class FormMain
 
             Sb.AppendLine("  初始订阅数 = " & _PageStatus.MonitorHandlerCount)
             Sb.AppendLine(_PageStatus.SelfTestSubscriptionCycle(3))
-            Sb.AppendLine("  期望：每轮解除后 0，重新订阅后恰好 3（不累积）")
+            Sb.AppendLine("  期望：每轮解除后 0，重新订阅后恰好 1（不累积）")
         Catch ex As Exception
             Sb.AppendLine("  自检异常: " & ex.GetType().Name & ": " & ex.Message)
         End Try

@@ -91,8 +91,7 @@ Public Module ModBindAddressTests
         Dim Best = ModNetwork.PickBestCandidate(List)
         AssertEqual("10.88.12.34", Best.Address, "PickBestCandidate 应选出有线地址")
     End Sub
-
-    ''' <summary>全是虚拟网卡时不能返回空 —— 退回一个非保留地址总比完全不绑强。</summary>
+    ' 虚拟接口不能作为自动认证的兜底出口。
     Private Sub Test_BindFallback()
         Dim List As New List(Of ModNetwork.BindCandidate) From {
             MakeCandidate("Meta", "Tunnel", "198.18.0.1"),
@@ -102,9 +101,8 @@ Public Module ModBindAddressTests
                     "这份输入里不应有可用候选")
 
         Dim Info = ModNetwork.ResolveBindAddressInfo("", List)
-        AssertEqual("Fallback", Info.Source, "应走 Fallback")
-        AssertTrue(Info.Address.Length > 0, "Fallback 也必须给出一个地址")
-        AssertFalse(Info.Address.StartsWith("127."), "Fallback 不能是 loopback")
+        AssertEqual("None", Info.Source, "仅有虚拟网卡应等待网络变化")
+        AssertEqual("", Info.Address, "不得选择已排除的出口")
     End Sub
 
     Private Sub Test_BindNone()
@@ -180,7 +178,7 @@ Public Module ModBindAddressTests
         RunTest("TUN / VPN / 虚拟网卡被排除", AddressOf Test_BindVirtualExcluded)
         RunTest("Loopback 与 APIPA 被排除", AddressOf Test_BindLoopbackApipa)
         RunTest("多候选排序：可用优先、有线优先", AddressOf Test_BindRanking)
-        RunTest("全部不可用时退回非保留地址", AddressOf Test_BindFallback)
+        RunTest("全部不可用时不自动选择虚拟网卡", AddressOf Test_BindFallback)
         RunTest("没有任何地址时明确报无可用出口", AddressOf Test_BindNone)
         RunTest("GUI 与 --accept 共用同一套解析", AddressOf Test_BindGuiAndAcceptShareResolution)
         RunTest("未指定出口时认证上下文自动解析出地址", AddressOf Test_BindContextAutoResolves)

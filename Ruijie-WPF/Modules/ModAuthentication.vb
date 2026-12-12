@@ -111,7 +111,8 @@ Public Module ModAuthentication
                                  Optional Server As String = "",
                                  Optional Timeout As Integer = 10,
                                  Optional BindAddress As String = "",
-                                 Optional Cookie As String = "") As AuthenticationResult
+                                 Optional Cookie As String = "",
+                                 Optional OnlyBound As Boolean = False) As AuthenticationResult
 
         If Not TryBeginAuthentication() Then
             Return New AuthenticationResult With {
@@ -125,7 +126,7 @@ Public Module ModAuthentication
             ' ---- 1. 门户发现（可能抛 PortalDiscoveryException，这里统一转成结果对象）----
             Dim Discovery As ModPortalDiscover.PortalDiscoveryResult = Nothing
             Try
-                Discovery = ModPortalDiscover.Discover(ProbeUrl, Server, Timeout, BindAddress)
+                Discovery = ModPortalDiscover.Discover(ProbeUrl, Server, Timeout, BindAddress, OnlyBound)
             Catch ex As ModPortalDiscover.PortalDiscoveryException
                 Return New AuthenticationResult With {
                     .Success = False,
@@ -170,7 +171,7 @@ Public Module ModAuthentication
 
         Dim Response As Dictionary(Of String, Object) = Nothing
         Try
-            Response = ModNetwork.LoginPayload(Prepared.Payload, EffectiveServer, Headers, Timeout)
+            Response = ModNetwork.LoginPayload(Prepared.Payload, EffectiveServer, Headers, Timeout, Discovery.BindAddress)
         Catch ex As Exception
             Prepared.Success = False
             Prepared.Message = "登录请求发送失败：" & ex.Message
@@ -188,7 +189,10 @@ Public Module ModAuthentication
 
         ' 登录成功后记住会话，供“断开”使用（只存内存，不写配置、不写日志）
         If Prepared.Success Then
-            RememberSession(Prepared.LoginResult.UserIndex, EffectiveServer)
+            RememberSession(Prepared.LoginResult.UserIndex, EffectiveServer, Discovery.BindAddress)
+        ElseIf Not String.IsNullOrEmpty(Prepared.LoginResult.ValidCodeUrl) OrElse Prepared.Message.Contains("验证码") Then
+            Prepared.Failure = AuthFailure.ValidCodeRequired
+            Prepared.Message = "请先在学校门户完成验证码验证，再手动连接。"
         End If
         Return Prepared
     End Function
@@ -565,6 +569,7 @@ Public Module ModAuthentication
     Private ReadOnly SessionGate As New Object()
     Private _SessionUserIndex As String = ""
     Private _SessionServer As String = ""
+    Private _SessionAddress As String = ""
 
     ''' <summary>当前会话的 userIndex；为空表示本进程尚未建立会话。属敏感数据，勿写日志。</summary>
     Public ReadOnly Property CurrentUserIndex As String
@@ -587,14 +592,19 @@ Public Module ModAuthentication
         SyncLock SessionGate
             _SessionUserIndex = ""
             _SessionServer = ""
+            _SessionAddress = ""
         End SyncLock
     End Sub
 
-    Private Sub RememberSession(UserIndex As String, Server As String)
-        If String.IsNullOrEmpty(UserIndex) Then Return
+    Private Sub RememberSession(UserIndex As String, Server As String, BindAddress As String)
+        If String.IsNullOrEmpty(UserIndex) Then
+            ClearSession()
+            Return
+        End If
         SyncLock SessionGate
             _SessionUserIndex = UserIndex
             _SessionServer = Server
+            _SessionAddress = If(BindAddress, "")
         End SyncLock
     End Sub
 
@@ -637,17 +647,34 @@ Public Module ModAuthentication
     ''' </summary>
     Public Function LogoutAuthenticated(Optional Server As String = "",
                                         Optional Timeout As Integer = 10,
-                                        Optional Cookie As String = "") As LogoutResult
-        Dim Result As New LogoutResult()
-        Dim UserIndex As String = CurrentUserIndex
-        Dim EffectiveServer As String = If(String.IsNullOrEmpty(Server), _SessionServer, Server)
-        If String.IsNullOrEmpty(EffectiveServer) Then EffectiveServer = ModConfig.SchoolServer
-        EffectiveServer = EffectiveServer.TrimEnd("/"c)
+                                        Optional Cookie As String = "",
+                                        Optional BindAddress As String = "") As LogoutResult
+        If Not TryBeginAuthentication() Then Return New LogoutResult With {
+            .Status = PortalLogoutStatus.Failed, .Message = "连接操作正在进行，请稍后再试。"}
+        Try
+            Return LogoutCore(Server, Timeout, Cookie, BindAddress)
+        Finally
+            EndAuthentication()
+        End Try
+    End Function
 
-        If UserIndex.Length = 0 Then
-            ' 本进程没登录过；尝试从门户当前会话问出 userIndex（程序重启后仍可用）
-            UserIndex = TryDiscoverCurrentUserIndex(EffectiveServer, Timeout)
+    Private Function LogoutCore(Server As String, Timeout As Integer, Cookie As String,
+                                BindAddress As String) As LogoutResult
+        Dim Result As New LogoutResult()
+        Dim UserIndex As String = ""
+        Dim EffectiveServer = If(String.IsNullOrEmpty(Server), ModConfig.SchoolServer, Server.TrimEnd("/"c))
+        SyncLock SessionGate
+            If String.IsNullOrEmpty(BindAddress) Then BindAddress = _SessionAddress
+            If _SessionServer = EffectiveServer AndAlso _SessionAddress = BindAddress Then UserIndex = _SessionUserIndex
+        End SyncLock
+        If BindAddress = "" Then BindAddress = ModNetwork.ResolveBindAddress(EffectiveServer)
+        If BindAddress = "" OrElse EffectiveServer <> ModConfig.SchoolServer Then
+            Return New LogoutResult With {.Message = "没有可用的校园网出口。"}
         End If
+
+        ' 优先使用当前出口上的最新会话，查不到时才沿用同一出口的登录响应。
+        Dim Current = TryDiscoverCurrentUserIndex(EffectiveServer, Timeout, BindAddress)
+        If Current <> "" Then UserIndex = Current
 
         If UserIndex.Length = 0 Then
             Result.Status = PortalLogoutStatus.NoSession
@@ -667,7 +694,7 @@ Public Module ModAuthentication
         Try
             Response = ModNetwork.PostJson(EffectiveServer & PortalLogoutPath,
                                            New Dictionary(Of String, String) From {{"userIndex", UserIndex}},
-                                           Headers, Timeout)
+                                           Headers, Timeout, BindAddress)
         Catch ex As Exception
             Result.Status = PortalLogoutStatus.Failed
             Result.Message = "断开请求发送失败：" & ex.Message
@@ -681,6 +708,7 @@ Public Module ModAuthentication
             Result.Message = If(String.IsNullOrEmpty(Parsed.Message), "断开成功", Parsed.Message)
             ClearSession()
         Else
+            ClearSession()
             Result.Status = PortalLogoutStatus.Failed
             Result.Message = If(String.IsNullOrEmpty(Parsed.Message), "断开失败", Parsed.Message)
         End If
@@ -692,7 +720,8 @@ Public Module ModAuthentication
     ''' 已联网时 GET /eportal/redirectortosuccess.jsp 会 302 到
     ''' success.jsp?userIndex=...（第二阶段实测行为）。
     ''' </summary>
-    Public Function TryDiscoverCurrentUserIndex(Server As String, Optional Timeout As Integer = 10) As String
+    Public Function TryDiscoverCurrentUserIndex(Server As String, Optional Timeout As Integer = 10,
+                                                Optional BindAddress As String = "") As String
         Try
             Dim Url As String = Server.TrimEnd("/"c) & "/eportal/redirectortosuccess.jsp"
             Dim Request As Net.HttpWebRequest = CType(Net.WebRequest.Create(Url), Net.HttpWebRequest)
@@ -701,18 +730,35 @@ Public Module ModAuthentication
             Request.Timeout = Math.Max(1, Timeout) * 1000
             Request.UserAgent = ModNetwork.DefaultUserAgent
 
-            Using Response As Net.HttpWebResponse = CType(Request.GetResponse(), Net.HttpWebResponse)
-                Return ExtractUserIndex(If(Response.Headers("Location"), ""))
+            ModNetwork.BindRequestToLocalAddress(Request, BindAddress)
+            Using Registration = ModNetwork.OperationToken.Register(AddressOf Request.Abort),
+                  Response = DirectCast(Request.GetResponse(), Net.HttpWebResponse)
+                If CInt(Response.StatusCode) < 300 OrElse CInt(Response.StatusCode) >= 400 Then Return ""
+                Return SessionIndexFromRedirect(Request.RequestUri, Response.Headers("Location"))
             End Using
+        Catch ex As Net.WebException
+            ex.Response?.Dispose()
+            Return ""
         Catch
             Return ""
         End Try
     End Function
 
     ''' <summary>从 success.jsp?userIndex=... 形式的 URL 中取出 userIndex。属敏感数据，勿写日志。</summary>
+    Friend Function SessionIndexFromRedirect(Source As Uri, Location As String) As String
+        Dim Target As Uri = Nothing
+        If Not Uri.TryCreate(Source, Location, Target) OrElse
+           Not Target.Scheme.Equals(Source.Scheme, StringComparison.OrdinalIgnoreCase) OrElse
+           Not Target.Authority.Equals(Source.Authority, StringComparison.OrdinalIgnoreCase) OrElse
+           Not Target.AbsolutePath.EndsWith("/success.jsp", StringComparison.OrdinalIgnoreCase) Then Return ""
+        Dim Index = ExtractUserIndex(Target.Query)
+        If String.IsNullOrWhiteSpace(Index) OrElse Index = "null" OrElse Index = "undefined" Then Return ""
+        Return Index
+    End Function
+
     Public Function ExtractUserIndex(Url As String) As String
         If String.IsNullOrEmpty(Url) Then Return ""
-        Dim Match = System.Text.RegularExpressions.Regex.Match(Url, "userIndex=([^&\s]+)",
+        Dim Match = System.Text.RegularExpressions.Regex.Match(Url, "(?:^|[?&])userIndex=([^&\s#]+)",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase)
         If Match.Success Then Return Match.Groups(1).Value
         Return ""
@@ -852,7 +898,7 @@ Public Module ModAuthentication
         ' 再看认证层的问题（账户 / 参数 / 门户）
         Select Case Result.Failure
             Case AuthFailure.MissingUserId
-                Return "账户问题：本地没有保存学号，请在配置页填写。"
+                Return "账户问题：" & If(String.IsNullOrEmpty(Result.Message), "请填写学号。", Result.Message)
             Case AuthFailure.MissingPassword
                 Return "账户问题：本地没有保存密码，请在配置页填写。"
             Case AuthFailure.InvalidOperator
@@ -862,7 +908,7 @@ Public Module ModAuthentication
             Case AuthFailure.ServiceNotAvailable
                 Return "门户问题：" & Result.Message
             Case AuthFailure.ValidCodeRequired
-                Return "门户问题：" & Result.Message
+                Return "请先在学校门户完成验证码验证，再手动连接。"
             Case AuthFailure.MissingPublicKey, AuthFailure.InvalidPublicKey
                 Return "门户问题：" & Result.Message
             Case AuthFailure.MissingQueryString

@@ -203,6 +203,7 @@ Public Module ModPortalDiscover
 
     ''' <summary>一次完整发现的结果。</summary>
     Public Class PortalDiscoveryResult
+        Public Property BindAddress As String = ""
         Public Property Status As PortalDiscoveryStatus = PortalDiscoveryStatus.NoRedirect
         ''' <summary>可读的说明（正常时为简要描述，失败时为原因）。</summary>
         Public Property Message As String = ""
@@ -332,12 +333,19 @@ Public Module ModPortalDiscover
 
         Dim HasAllParams As Boolean = True
         For Each Name In RequiredRedirectParams
-            If Info.GetParameter(Name) Is Nothing Then
+            If String.IsNullOrWhiteSpace(Info.GetParameter(Name)) Then
                 HasAllParams = False
                 Exit For
             End If
         Next
-        If HasAllParams Then Return PortalDiscoveryStatus.NeedAuthentication
+        Dim Target As Uri = Nothing
+        If Not Uri.TryCreate(Info.PortalUrl, UriKind.Absolute, Target) Then Return PortalDiscoveryStatus.InvalidLocation
+        If HasAllParams Then
+            If Not String.IsNullOrEmpty(Target.UserInfo) OrElse
+               Not String.Equals(GetOrigin(Info.PortalUrl), DefaultServer, StringComparison.OrdinalIgnoreCase) OrElse
+               Not Target.AbsolutePath.Equals(IndexPath, StringComparison.OrdinalIgnoreCase) Then Return PortalDiscoveryStatus.InvalidLocation
+            Return PortalDiscoveryStatus.NeedAuthentication
+        End If
 
         ' 看起来像门户登录页，但缺少认证参数
         For Each Hint In PortalLocationHints
@@ -346,8 +354,12 @@ Public Module ModPortalDiscover
             End If
         Next
 
-        ' 普通 302（例如已联网时微软自己的跳转）
-        Return PortalDiscoveryStatus.AlreadyOnline
+        If (Target.Scheme = Uri.UriSchemeHttp OrElse Target.Scheme = Uri.UriSchemeHttps) AndAlso
+           Target.Host.Equals("go.microsoft.com", StringComparison.OrdinalIgnoreCase) AndAlso
+           Target.AbsolutePath.TrimEnd("/"c).Equals("/fwlink", StringComparison.OrdinalIgnoreCase) Then
+            Return PortalDiscoveryStatus.AlreadyOnline
+        End If
+        Return PortalDiscoveryStatus.NoRedirect
     End Function
 
     ''' <summary>取 URL 的 scheme://host[:port]；失败返回 ""。</summary>
@@ -379,8 +391,8 @@ Public Module ModPortalDiscover
             Return False
         End If
         Dim Exp As String = ExponentHex.Trim()
-        If Exp.Length > 16 Then
-            ErrorMessage = "公钥 exponent 长度异常（" & Exp.Length & " 个十六进制字符）。"
+        If Exp.Length > 16 OrElse Not Exp.TrimStart("0"c).Equals("10001", StringComparison.OrdinalIgnoreCase) Then
+            ErrorMessage = "门户公钥指数不符合预期。"
             Return False
         End If
 
@@ -389,9 +401,9 @@ Public Module ModPortalDiscover
             Return False
         End If
         Dim Modu As String = ModulusHex.Trim()
-        If Modu.Length < 32 OrElse Modu.Length > 2048 Then
-            ErrorMessage = "公钥 modulus 长度异常（" & Modu.Length & " 个十六进制字符，" &
-                           "合理范围 32–2048，即 128–8192 bit）。"
+        If Modu.Length < 256 OrElse Modu.Length > 2048 OrElse Modu.Length Mod 2 <> 0 OrElse
+           Modu.StartsWith("0") OrElse Convert.ToInt32(Modu.Substring(Modu.Length - 1), 16) Mod 2 = 0 Then
+            ErrorMessage = "门户公钥模数不符合预期。"
             Return False
         End If
 
@@ -626,7 +638,9 @@ Public Module ModPortalDiscover
             Return Result
         End If
 
-        Return BuildRedirectResult(Response.StatusCode, Response.Location)
+        Dim Parsed = BuildRedirectResult(Response.StatusCode, Response.Location)
+        Parsed.BindAddress = BindAddress
+        Return Parsed
     End Function
 
     ''' <summary>
@@ -666,6 +680,8 @@ Public Module ModPortalDiscover
                 Case PortalDiscoveryStatus.AlreadyOnline
                     Result.Redirect = Info
                     Result.Message = "未检测到门户重定向（普通 HTTP " & StatusCode & " 跳转），当前已联网。"
+                Case PortalDiscoveryStatus.NoRedirect
+                    Result.Message = "探测返回未知跳转，无法确定认证状态。"
                 Case Else
                     Result.Message = "Location 无效：" & ParseError
             End Select
@@ -673,7 +689,7 @@ Public Module ModPortalDiscover
         End If
 
         ' ---- 2xx：拿到真实内容，说明流量没有被劫持，当前已联网 ----
-        If StatusCode >= 200 AndAlso StatusCode < 300 Then
+        If StatusCode = 204 Then
             Result.Status = PortalDiscoveryStatus.AlreadyOnline
             Result.Message = "未检测到门户重定向，当前已联网（HTTP " & StatusCode & "）。"
             Return Result
@@ -690,7 +706,8 @@ Public Module ModPortalDiscover
     '''   TCP 通但接口失败  → PortalRequestFailed （服务器在，但认证参数拿不到）
     ''' 非接口类状态原样保留。
     ''' </summary>
-    Private Function ResolvePortalFailureStatus(Server As String, Fallback As PortalDiscoveryStatus) As PortalDiscoveryStatus
+    Private Function ResolvePortalFailureStatus(Server As String, Fallback As PortalDiscoveryStatus,
+                                                 Optional BindAddress As String = "") As PortalDiscoveryStatus
         If Fallback <> PortalDiscoveryStatus.PortalRequestFailed AndAlso
            Fallback <> PortalDiscoveryStatus.Unreachable Then
             Return Fallback
@@ -698,7 +715,7 @@ Public Module ModPortalDiscover
 
         Dim Reachable As Boolean = False
         Try
-            Reachable = ModNetwork.TcpProbe(Server, 3)
+            Reachable = ModNetwork.TcpProbe(Server, 3, BindAddress)
         Catch
         End Try
 
@@ -712,22 +729,12 @@ Public Module ModPortalDiscover
     ''' 不该成为唯一尝试，否则网卡换 IP 之后整个认证就死了。
     ''' 没传：用 ResolveBindAddress 选出的最佳出口打头。
     ''' </summary>
-    Private Function BuildProbeCandidates(BindAddress As String) As List(Of String)
+    Friend Function BuildProbeCandidates(BindAddress As String) As List(Of String)
         Dim Result As New List(Of String)
-
         If Not String.IsNullOrEmpty(BindAddress) Then Result.Add(BindAddress.Trim())
-
-        Dim Info As ModNetwork.BindResolution = ModNetwork.ResolveBindAddressInfo()
-        If Info IsNot Nothing AndAlso Not String.IsNullOrEmpty(Info.Address) AndAlso
-           Not Result.Contains(Info.Address) Then
-            Result.Add(Info.Address)
-        End If
-
-        ' 其余可用物理网卡作为兜底。被排除的虚拟网卡不进候选 —— 它们正是问题来源。
         For Each C In ModNetwork.GetCandidateBindAddresses()
             If C.Usable AndAlso Not Result.Contains(C.Address) Then Result.Add(C.Address)
         Next
-
         Return Result
     End Function
 
@@ -778,24 +785,30 @@ Public Module ModPortalDiscover
     Public Function Discover(Optional ProbeUrl As String = DefaultProbeUrl,
                              Optional Server As String = "",
                              Optional Timeout As Integer = DefaultTimeoutSeconds,
-                             Optional BindAddress As String = "") As PortalDiscoveryResult
+                             Optional BindAddress As String = "",
+                             Optional OnlyBound As Boolean = False) As PortalDiscoveryResult
         ModAuthTrace.CountDiscovery()
 
         ' BindAddress 为空时自动解析本机出口，并准备好「失败就换下一个」的候选序列。
-        Dim Candidates As List(Of String) = BuildProbeCandidates(BindAddress)
+        Dim Candidates = If(OnlyBound, New List(Of String) From {BindAddress}, BuildProbeCandidates(BindAddress))
 
         Dim Result As PortalDiscoveryResult = Nothing
         Dim Tried As New List(Of String)
 
+        Dim Budget = Diagnostics.Stopwatch.StartNew()
         For Each Candidate In Candidates
+            ModNetwork.OperationToken.ThrowIfCancellationRequested()
+            Dim Remaining = Timeout - CInt(Math.Floor(Budget.Elapsed.TotalSeconds))
+            If Remaining <= 0 Then Exit For
             Tried.Add(Candidate)
-            Result = DiscoverRedirect(ProbeUrl, Timeout, Candidate)
-
-            ' 探测请求本身失败才换下一个出口；AlreadyOnline / NeedAuthentication 都是有效结论
-            If Result.Status <> PortalDiscoveryStatus.ProbeFailed Then
+            Dim Probe = DiscoverRedirect(ProbeUrl, Math.Min(Remaining, If(Candidates.Count > 1, 3, Timeout)), Candidate)
+            If Probe.NeedsAuthentication Then
+                Result = Probe
                 BindAddress = Candidate
                 Exit For
             End If
+            If Result Is Nothing OrElse Probe.Status = PortalDiscoveryStatus.AlreadyOnline OrElse
+                Result.Status = PortalDiscoveryStatus.ProbeFailed Then Result = Probe
         Next
 
         If Result Is Nothing Then
@@ -832,7 +845,7 @@ Public Module ModPortalDiscover
             ' 在未认证状态下拿不到响应，被误判成「认证服务器不可达」。
             Result.PageInfo = FetchPageInfo(QueryString, EffectiveServer, Timeout, BindAddress)
         Catch ex As PortalDiscoveryException
-            Result.Status = ResolvePortalFailureStatus(EffectiveServer, ex.Status)
+            Result.Status = ResolvePortalFailureStatus(EffectiveServer, ex.Status, BindAddress)
             Result.Message = "取得 pageInfo 失败：" & ex.Message
             Return Result
         End Try
@@ -845,7 +858,7 @@ Public Module ModPortalDiscover
                 Result.Services = Result.PageInfo.Services
                 Result.Message = "portal 参数已取得；getServices 失败，已回退到 pageInfo.service（" & ex.Message & "）"
             Else
-                Result.Status = ResolvePortalFailureStatus(EffectiveServer, ex.Status)
+                Result.Status = ResolvePortalFailureStatus(EffectiveServer, ex.Status, BindAddress)
                 Result.Message = "取得服务列表失败：" & ex.Message
                 Return Result
             End If
@@ -881,7 +894,7 @@ Public Module ModPortalDiscover
             ' 门户接口请求失败 ≠ 门户服务器不可达：这里先用 TCP 预检区分，
             ' 再由 ResolvePortalFailureStatus 统一决定最终状态。
             Throw New PortalDiscoveryException(
-                ResolvePortalFailureStatus(Server, PortalDiscoveryStatus.PortalRequestFailed),
+                ResolvePortalFailureStatus(Server, PortalDiscoveryStatus.PortalRequestFailed, BindAddress),
                 Action & " 请求失败：" & GetDictStr(Response, "message"))
         End If
 
@@ -906,7 +919,8 @@ Public Module ModPortalDiscover
 
             ModNetwork.BindRequestToLocalAddress(Request, BindAddress)
 
-            Using Response As HttpWebResponse = CType(Request.GetResponse(), HttpWebResponse)
+            Using Registration = ModNetwork.OperationToken.Register(AddressOf Request.Abort),
+                  Response = DirectCast(Request.GetResponse(), HttpWebResponse)
                 Result.StatusCode = CInt(Response.StatusCode)
                 Result.Location = If(Response.Headers("Location"), "")
             End Using

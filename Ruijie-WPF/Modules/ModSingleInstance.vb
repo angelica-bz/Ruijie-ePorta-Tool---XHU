@@ -32,8 +32,8 @@ Imports Microsoft.VisualBasic
 ''' </summary>
 Public Class ModSingleInstance
 
-    Private Const MutexName As String = "Local\Ruijie_ePorta_Tool_SingleInstance"
-    Private Const EventName As String = "Local\Ruijie_ePorta_Tool_ActivateEvent"
+    Private ReadOnly MutexName As String = "Local\Ruijie_ePorta_Tool_SingleInstance" & If(Application.SelfTest, "_Test", "")
+    Private ReadOnly EventName As String = "Local\Ruijie_ePorta_Tool_ActivateEvent" & If(Application.SelfTest, "_Test", "")
 
     Private _Mutex As Mutex
     Private _Event As EventWaitHandle
@@ -70,7 +70,7 @@ Public Class ModSingleInstance
     ''' 返回 True  = 本进程是第一个实例，继续正常启动。
     ''' 返回 False = 已有实例在运行；激活信号已发出，调用方应**立即退出**。
     ''' </summary>
-    Public Function TryAcquire() As Boolean
+    Public Function TryAcquire(Optional ExclusiveTest As Boolean = False) As Boolean
         Dim CreatedNew As Boolean = False
         Try
             _Mutex = New Mutex(initiallyOwned:=True, name:=MutexName, createdNew:=CreatedNew)
@@ -79,7 +79,7 @@ Public Class ModSingleInstance
             Log(ex, "[SingleInstance] 创建 Mutex 失败，本次不启用单实例保护")
             Trace("Mutex 创建异常，退化为无保护: " & ex.Message)
             _Mutex = Nothing
-            Return True
+            Return Not ExclusiveTest
         End Try
 
         Trace("CreatedNew=" & CreatedNew.ToString())
@@ -88,12 +88,12 @@ Public Class ModSingleInstance
             _Mutex.Dispose()
             _Mutex = Nothing
             Trace("检测到已有实例，发送激活信号…")
-            SignalExisting()
+            If Not ExclusiveTest Then SignalExisting()
             Trace("激活信号已发送，本进程退出")
             Return False
         End If
 
-        StartListener()
+        If Not ExclusiveTest Then StartListener()
         Return True
     End Function
 

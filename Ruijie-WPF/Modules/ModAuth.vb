@@ -18,7 +18,7 @@ Imports Microsoft.VisualBasic
 '''   service —— 来自本模块唯一的运营商映射表，并用门户实际返回的服务列表校验。
 '''   queryString —— 原样透传 discovery.Redirect.QueryString，不在本层做任何编解码；
 '''                  最终由 ModNetwork.EncodeFormData 统一编码一次。
-'''   passwordEncrypt —— 由门户决定（PortalPageInfo.PasswordEncrypt），UI 不得干预。
+'''   passwordEncrypt —— 必须明确启用，禁止以空值或 false 降级。
 '''   mac 默认值 —— 由 ModCrypto 负责，本模块不复制该逻辑。
 '''
 ''' ============================================================================
@@ -303,6 +303,9 @@ Public Module ModAuth
         If UserId.Length = 0 Then
             Return Fail(Failure, Message, AuthFailure.MissingUserId, "学号不能为空。")
         End If
+        If UserId.Contains("@") OrElse UserId.Any(Function(C) Char.IsControl(C)) Then
+            Return Fail(Failure, Message, AuthFailure.MissingUserId, "请使用纯学号，不含拨号后缀。")
+        End If
 
         If String.IsNullOrEmpty(Account.Password) Then
             Return Fail(Failure, Message, AuthFailure.MissingPassword, "密码不能为空。")
@@ -348,38 +351,36 @@ Public Module ModAuth
         Dim ValidCode As String = If(Account.ValidCode, "")
         If PageInfo.RequiresValidCode AndAlso ValidCode.Length = 0 Then
             Return Fail(Failure, Message, AuthFailure.ValidCodeRequired,
-                        "门户当前需要验证码，请填写后重试。" &
-                        If(String.IsNullOrEmpty(PageInfo.ValidCodeUrl), "",
-                           "（验证码地址：" & PageInfo.ValidCodeUrl & "）"))
+                        "请先在学校门户完成验证码验证，再手动连接。")
         End If
         If Not PageInfo.RequiresValidCode Then ValidCode = ""
 
-        ' ---- 5. 密码处理（加密与否由门户决定） ----
-        Dim FinalPassword As String = Account.Password
-        If PageInfo.PasswordEncrypt Then
-            Dim Reason As String = ""
-            If String.IsNullOrEmpty(PageInfo.PublicKeyModulus) OrElse String.IsNullOrEmpty(PageInfo.PublicKeyExponent) Then
-                Return Fail(Failure, Message, AuthFailure.MissingPublicKey,
-                            "门户要求加密密码，但没有下发公钥。")
-            End If
-            If Not ModPortalDiscover.ValidatePublicKey(PageInfo.PublicKeyExponent, PageInfo.PublicKeyModulus, Reason) Then
-                Return Fail(Failure, Message, AuthFailure.InvalidPublicKey,
-                            "门户下发的公钥不可用：" & Reason)
-            End If
-            Try
-                ' mac 的默认值由 ModCrypto 决定（Nothing / "" → "111111111"），本层不重复该逻辑。
-                ModAuthTrace.CountPasswordEncryption()
-                FinalPassword = ModCrypto.EncryptPassword(Account.Password,
-                                                          Discovery.Redirect.Mac,
-                                                          PageInfo.PublicKeyModulus,
-                                                          PageInfo.PublicKeyExponent)
-            Catch ex As Exception
-                Return Fail(Failure, Message, AuthFailure.PasswordEncryptFailed,
-                            "密码加密失败：" & ex.Message)
-            End Try
+        ' ---- 5. 密码处理（仅接受明确启用加密的门户） ----
+        If Not PageInfo.PasswordEncrypt Then
+            Return Fail(Failure, Message, AuthFailure.InvalidPublicKey, "门户没有明确启用密码加密，已停止提交。")
         End If
+        Dim FinalPassword As String
+        Dim Reason As String = ""
+        If String.IsNullOrEmpty(PageInfo.PublicKeyModulus) OrElse String.IsNullOrEmpty(PageInfo.PublicKeyExponent) Then
+            Return Fail(Failure, Message, AuthFailure.MissingPublicKey,
+                        "门户要求加密密码，但没有下发公钥。")
+        End If
+        If Not ModPortalDiscover.ValidatePublicKey(PageInfo.PublicKeyExponent, PageInfo.PublicKeyModulus, Reason) Then
+            Return Fail(Failure, Message, AuthFailure.InvalidPublicKey,
+                        "门户下发的公钥不可用：" & Reason)
+        End If
+        Try
+            ' mac 的默认值由 ModCrypto 决定（Nothing / "" → "111111111"），本层不重复该逻辑。
+            ModAuthTrace.CountPasswordEncryption()
+            FinalPassword = ModCrypto.EncryptPassword(Account.Password,
+                                                      Discovery.Redirect.Mac,
+                                                      PageInfo.PublicKeyModulus,
+                                                      PageInfo.PublicKeyExponent)
+        Catch ex As Exception
+            Return Fail(Failure, Message, AuthFailure.PasswordEncryptFailed,
+                        "密码加密失败：" & ex.Message)
+        End Try
 
-        ' ---- 6. 组装 ----
         Payload = New AuthPayload With {
             .UserId = UserId,
             .Password = FinalPassword,

@@ -142,9 +142,9 @@ Public Module ModPageConfigTests
         AssertTrue(State.UnknownServiceHint.Contains("无法识别"), "应提示网络类型无法识别：" & State.UnknownServiceHint)
         AssertTrue(State.UnknownServiceHint.Contains("重新选择"), "应提示重新选择")
 
-        ' 下拉框默认落到一个有效项，而不是 Unknown
+        ' 保留未知状态，要求重新选择
         Dim Form As ModAccountForm.AccountForm = ModAccountForm.BuildForm(Loaded)
-        AssertTrue(Form.[Operator] <> PortalOperator.Unknown, "下拉框应默认选中有效项")
+        AssertEqual(PortalOperator.Unknown, Form.[Operator], "未知服务必须重新选择")
 
         ' 用户重新选择并保存后，未知标记被清空
         Dim Outcome As ModAccountForm.SaveOutcome =
@@ -252,12 +252,13 @@ Public Module ModPageConfigTests
         AssertTrue(ModAccountForm.ApplyAndSave(Form, Path_).Success, "清除并设置新密码应成功")
         AssertEqual("AfterClear1", LoadAppConfigFrom(Path_).User.Password, "应为新密码")
 
-        ' 清除且不输入新密码 → 校验失败（不允许把配置存成没有密码的状态）
+        ' 确认清除后允许保存空密码
         Dim ClearOnly As ModAccountForm.AccountForm = BlankPasswordForm("1234567890123", PortalOperator.Telecom)
         ClearOnly.ClearStoredPassword = True
         Dim Outcome As ModAccountForm.SaveOutcome = ModAccountForm.ApplyAndSave(ClearOnly, Path_)
-        AssertFalse(Outcome.Success, "只清除不输入新密码应被拒绝")
-        AssertEqual("请输入密码", Outcome.ValidationError, "应提示请输入密码")
+        AssertTrue(Outcome.Success, "只清除密码应成功")
+        AssertEqual("", ReadStoredProtectedPassword(Path_), "确认清除后不得保留密文")
+        AssertFalse(Outcome.Config.IsReadyForAuthentication, "必须重新输入密码")
     End Sub
 
     Private Sub Test_PcSaveMessages()

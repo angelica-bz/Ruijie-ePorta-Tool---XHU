@@ -486,28 +486,41 @@ Public Module ModBase
 
     Public DailyWriteEnabled As Boolean = True
 
+    Private ReadOnly DailyLock As New Object()
+    Private _LastCleanup As DateTime = DateTime.MinValue
+
     Public Sub DailyWrite(Msg As String)
         If Not DailyWriteEnabled Then Return
-        Dim Today As String = Date.Now.ToString("yyyy-MM-dd")
-        Dim LogsDir As String = GetLogsDir()
-        Try
-            If Not Directory.Exists(LogsDir) Then Directory.CreateDirectory(LogsDir)
-        Catch ex As Exception
-            Return
-        End Try
-        Try
-            Dim LogFile As String = System.IO.Path.Combine(LogsDir, Today & ".txt")
-            File.AppendAllText(LogFile, Msg, Text.Encoding.UTF8)
-        Catch
-        End Try
+        SyncLock DailyLock
+            Try
+                Dim Today = Date.Today
+                Dim LogsDir = GetLogsDir()
+                Directory.CreateDirectory(LogsDir)
+                If _LastCleanup <> Today Then
+                    CleanOldLogs(7)
+                    _LastCleanup = Today
+                End If
+                Dim LogFile = System.IO.Path.Combine(LogsDir, Today.ToString("yyyy-MM-dd") & ".txt")
+                File.AppendAllText(LogFile, SanitizeLog(Msg), Text.Encoding.UTF8)
+            Catch ex As Exception
+                Debug.WriteLine("日志写入失败：" & ex.GetType().Name)
+            End Try
+        End SyncLock
     End Sub
+
+    Friend Function SanitizeLog(Msg As String) As String
+        Dim Safe = System.Text.RegularExpressions.Regex.Replace(If(Msg, ""),
+            "(?i)(?:https?://|\b(?:password(?:_protected)?|cookie|userIndex|userId|queryString|JSESSIONID|wlanuserip)\s*[:=])[^\r\n]*", "[已隐藏]")
+        Return System.Text.RegularExpressions.Regex.Replace(Safe, "\b(?:\d{1,3}\.){3}\d{1,3}\b", "[地址]")
+    End Function
 
     Public Sub CleanOldLogs(Optional KeepDays As Integer = 7)
         Dim LogsDir As String = GetLogsDir()
         If Not Directory.Exists(LogsDir) Then Return
         Dim Cutoff As Date = Date.Now.AddDays(-KeepDays)
         Try
-            For Each F In Directory.GetFiles(LogsDir)
+            For Each F In Directory.GetFiles(LogsDir, "????-??-??.txt")
+                If Not String.Equals(IO.Path.GetExtension(F), ".txt", StringComparison.OrdinalIgnoreCase) Then Continue For
                 Dim Stem As String = System.IO.Path.GetFileNameWithoutExtension(F)
                 Dim FileDate As Date
                 If Date.TryParseExact(Stem, "yyyy-MM-dd", Nothing, Globalization.DateTimeStyles.None, FileDate) Then

@@ -33,13 +33,10 @@ jobs:
       - name: Build
         shell: pwsh
         run: |
-          # Debug 与 Release 在 vbproj 里共用 bin\ 输出目录，直接连续构建会互相覆盖。
-          # 用 OutDir 把两种配置分到各自子目录，产物可分别归档、也便于各自跑测试。
           msbuild Ruijie-WPF.sln `
             /t:Rebuild `
             /p:Configuration=${{ matrix.configuration }} `
             /p:Platform="Any CPU" `
-            /p:OutDir="bin\${{ matrix.configuration }}\" `
             /v:minimal /nologo
 
           if ($LASTEXITCODE -ne 0) {
@@ -126,6 +123,10 @@ jobs:
             Write-Error "离线测试失败（${{ matrix.configuration }}，退出码 $code）"
             exit $code
           }
+
+      - name: Verify loopback HTTP requests
+        shell: pwsh
+        run: .\tests\Test-Loopback.ps1 -Configuration ${{ matrix.configuration }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

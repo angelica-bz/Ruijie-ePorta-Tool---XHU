@@ -111,8 +111,18 @@ Public Module ModTestFixtures
 #Region "ModCredential / ModConfig 测试夹具"
 
     ''' <summary>测试专用临时目录，绝不触碰真实的 bin\config.yml。</summary>
+    Private ReadOnly TempRoot As String = IO.Path.Combine(IO.Path.GetTempPath(), "ruijie-cfg-tests", Guid.NewGuid().ToString("N"))
+
+    Friend Sub CleanTemporaryFiles()
+        Try
+            If IO.Directory.Exists(TempRoot) Then IO.Directory.Delete(TempRoot, True)
+        Catch ex As IO.IOException
+            Console.WriteLine("临时测试目录仍在使用。")
+        End Try
+    End Sub
+
     Friend Function CfgTempDir() As String
-        Dim Dir As String = IO.Path.Combine(IO.Path.GetTempPath(), "ruijie-cfg-tests")
+        Dim Dir As String = TempRoot
         If Not IO.Directory.Exists(Dir) Then IO.Directory.CreateDirectory(Dir)
         Return Dir
     End Function
